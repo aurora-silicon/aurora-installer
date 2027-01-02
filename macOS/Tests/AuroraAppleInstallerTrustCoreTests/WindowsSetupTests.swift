@@ -328,6 +328,20 @@
             uppercaseStorage,
             oversizedEntry: ("windows/winpe/halext/huge.dll", (128 << 20) + 1))
         ),
+        (
+          "pep without sys binary",
+          Self.storedZIP(
+            uppercaseStorage
+              + [
+                ("windows/winpe/pep/AppleCpuFreqPep.inf", Data("[DefaultInstall.NTARM64]\r\n".utf8))
+              ])
+        ),
+        (
+          "pep without primitive inf",
+          Self.storedZIP(
+            uppercaseStorage
+              + [("windows/winpe/pep/AppleCpuFreqPep.sys", Data("MZ-PEP".utf8))])
+        ),
       ]
       for (label, zipBytes) in invalidPayloads {
         let badArchive = try await IPSWArchive.open(
@@ -339,6 +353,29 @@
           XCTAssertEqual(error, .invalidPayload, label)
         }
       }
+
+      // 4b. Optional windows/winpe/pep/* (AppleCpuFreqPep Primitive INF + .sys + helper) stages into aurora/pep/.
+      let pepSYS = Data("MZ-synthetic-cpufreq-pep".utf8)
+      let pepINF = Data("[Version]\r\n[DefaultInstall.NTARM64]\r\n".utf8)
+      let pepCAT = Data("synthetic-pep-cat".utf8)
+      let pepPS1 = Data("Write-Output 'pep'\r\n".utf8)
+      let withPepArchive = try await IPSWArchive.open(
+        NativeRawImageWriterTests.Source(
+          bytes: Self.storedZIP(
+            withHalEntries
+              + [
+                ("windows/winpe/pep/AppleCpuFreqPep.sys", pepSYS),
+                ("windows/winpe/pep/AppleCpuFreqPep.inf", pepINF),
+                ("windows/winpe/pep/AppleCpuFreqPep.cat", pepCAT),
+                ("windows/winpe/pep/Install-AppleCpuFreqPep.ps1", pepPS1),
+              ])))
+      let withPepMedia = try await WindowsSetupMedia(
+        contract: contract, edition: 3, archive: withPepArchive)
+      let pepAdditions = withPepMedia.bootImageAdditions()
+      XCTAssertEqual(pepAdditions["aurora/pep/AppleCpuFreqPep.sys"], pepSYS)
+      XCTAssertEqual(pepAdditions["aurora/pep/AppleCpuFreqPep.inf"], pepINF)
+      XCTAssertEqual(pepAdditions["aurora/pep/AppleCpuFreqPep.cat"], pepCAT)
+      XCTAssertEqual(pepAdditions["aurora/pep/Install-AppleCpuFreqPep.ps1"], pepPS1)
 
       // 5. End-to-end boot.wim injection + FAT32 setup volume generation with espPartition.
       let disc = FileManager.default.temporaryDirectory

@@ -5,6 +5,9 @@ setlocal EnableExtensions
 set LOG=C:\AuroraSetup\drivers.log
 >> %LOG% echo [%DATE% %TIME%] Setup complete
 if exist C:\AuroraSetup\drivers-after-setup pnputil /add-driver C:\AuroraSetup\drivers-after-setup\*.inf /subdirs /install >> %LOG% 2>&1
+if exist C:\AuroraSetup\drivers-after-setup\AppleCpuFreqPep\Install-AppleCpuFreqPep.ps1 (
+  powershell -NoProfile -ExecutionPolicy Bypass -File C:\AuroraSetup\drivers-after-setup\AppleCpuFreqPep\Install-AppleCpuFreqPep.ps1 -PackageDir C:\AuroraSetup\drivers-after-setup\AppleCpuFreqPep >> %LOG% 2>&1
+)
 if not exist C:\AuroraSetup\target.cmd (
   >> %LOG% echo WARNING: C:\AuroraSetup\target.cmd missing; skipping setup partition cleanup
   exit /b 0

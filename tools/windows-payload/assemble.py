@@ -12,74 +12,42 @@ import hashlib
 import json
 import math
 import re
-import struct
 import sys
 import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from glass_packaging import (  # noqa: E402
+    HAL_EXTENSION_DLL,
+    INF_TOKEN_RE,
+    PEP_PACKAGE_NAME,
+    certificate_registry,
+    expand_inf_strings,
+    list_tree_files,
+    parse_inf,
+    read_der_certificate,
+    read_inf_text,
+    strip_inf_comment,
+    validate_hal_driver,
+    validate_mu_firmware,
+    validate_pep_driver,
+    validate_storage_driver,
+)
+
 LAYOUT = "windows-setup-v1"
 TARGET = ("omarchy_target", "apple-silicon-full-os")
 STAMP = (2026, 1, 1, 0, 0, 0)
 BOOT_MEMBERS = re.compile(r"esp/aurora/stage1(-secure)?\.(bin|macho)$")
 EFI_HEADROOM_BYTES = 64 << 20
-HAL_EXTENSION_DLL = "halextappleinterruptcontroller.dll"
 MACHO_BOOT_BOARD_PREFIXES = re.compile(r"^j[678]", re.IGNORECASE)
-INF_TOKEN_RE = re.compile(r"%([^%]+)%")
 
 
 def windows_text(path):
     """Windows' command interpreter needs its own line endings."""
     return path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8")
-
-
-def read_der_certificate(path):
-    """Read a DER-encoded X.509 certificate."""
-    data = path.read_bytes()
-    if len(data) < 2 or data[:1] != b"\x30":
-        raise SystemExit(f"{path}: the certificate must be DER")
-    return data
-
-
-def certificate_registry(certificates, root_certificates=(), intermediate_certificates=()):
-    """A .reg file that trusts the driver-signing certificate chain.
-
-    When root_certificates is empty, every certificate in certificates is placed
-    in both ROOT and TrustedPublisher (backward-compatible single-cert mode).
-    When root_certificates is provided, ROOT gets root_certificates, CA gets
-    intermediate_certificates, and TrustedPublisher gets certificates.
-    """
-    if isinstance(certificates, (bytes, bytearray)):
-        publishers = [bytes(certificates)]
-    else:
-        publishers = [bytes(cert) for cert in certificates]
-    roots = [bytes(cert) for cert in root_certificates] if root_certificates else list(publishers)
-    intermediates = [bytes(cert) for cert in intermediate_certificates]
-
-    lines = ["Windows Registry Editor Version 5.00", ""]
-    key = r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\SystemCertificates"
-    for store, certs in (("ROOT", roots), ("CA", intermediates), ("TrustedPublisher", publishers)):
-        seen = set()
-        for der in certs:
-            digest = hashlib.sha1(der).digest()
-            thumb = digest.hex().upper()
-            if thumb in seen:
-                continue
-            seen.add(thumb)
-            blob = struct.pack("<III", 3, 1, len(digest)) + digest
-            blob += struct.pack("<III", 32, 1, len(der)) + der
-            value = ",".join(f"{byte:02x}" for byte in blob)
-            lines += [rf"[{key}\{store}\Certificates\{thumb}]", f'"Blob"=hex:{value}', ""]
-    return "\r\n".join(lines).encode("ascii")
-
-
-def list_tree_files(folder):
-    """Return regular non-hidden files under folder in deterministic order."""
-    return [
-        path
-        for path in sorted(folder.rglob("*"))
-        if path.is_file() and not any(part.startswith(".") for part in path.relative_to(folder).parts)
-    ]
 
 
 def tree(folder, prefix):
@@ -94,157 +62,13 @@ def stage2(path):
     return data
 
 
-def read_inf_text(path):
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    if raw.startswith(b"\xef\xbb\xbf"):
-        return raw.decode("utf-8-sig")
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw.decode("latin-1")
-
-
-def strip_inf_comment(line):
-    in_quotes = False
-    for index, ch in enumerate(line):
-        if ch == '"':
-            in_quotes = not in_quotes
-        elif ch == ";" and not in_quotes:
-            return line[:index]
-    return line
-
-
-def parse_inf(path):
-    """Parse INF sections and [Strings] entries case-insensitively."""
-    text = read_inf_text(path)
-    logical_lines = []
-    pending = ""
-    for raw_line in text.splitlines():
-        cleaned = strip_inf_comment(raw_line).rstrip()
-        if pending:
-            cleaned = pending + cleaned.lstrip()
-            pending = ""
-        if cleaned.endswith("\\"):
-            pending = cleaned[:-1]
-            continue
-        logical_lines.append(cleaned)
-    if pending:
-        logical_lines.append(pending)
-
-    sections = {}
-    current = None
-    for line in logical_lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("[") and stripped.endswith("]"):
-            current = stripped[1:-1].strip().lower()
-            sections.setdefault(current, [])
-            continue
-        if current is None or "=" not in stripped:
-            continue
-        key, _, value = stripped.partition("=")
-        sections[current].append((key.strip().lower(), value.strip()))
-
-    strings = {}
-    for key, value in sections.get("strings", ()):
-        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
-            value = value[1:-1]
-        strings[key] = value
-    return sections, strings
-
-
-def expand_inf_strings(value, strings):
-    def replace(match):
-        token = match.group(1).lower()
-        return strings.get(token, match.group(0))
-
-    expanded = INF_TOKEN_RE.sub(replace, value).strip()
-    if len(expanded) >= 2 and expanded[0] == '"' and expanded[-1] == '"':
-        expanded = expanded[1:-1]
-    return expanded
-
-
-def validate_storage_driver(folder, service_name, *, allow_unsigned=False):
-    """Validate storage driver files and confirm StartType = 0 for service_name."""
-    if not folder.is_dir():
-        raise SystemExit(f"{folder}: storage driver path is not a directory")
-    files = list_tree_files(folder)
-    sys_files = [p for p in files if p.suffix.lower() == ".sys"]
-    if len(sys_files) != 1:
-        raise SystemExit(f"{folder}: the storage driver folder needs exactly one .sys file (found {len(sys_files)})")
-    inf_files = [p for p in files if p.suffix.lower() == ".inf"]
-    if not inf_files:
-        raise SystemExit(f"{folder}: the storage driver folder needs at least one .inf file")
-    cat_files = [p for p in files if p.suffix.lower() == ".cat"]
-    if not cat_files and not allow_unsigned:
-        raise SystemExit(
-            f"{folder}: the storage driver folder needs at least one .cat catalog file "
-            "(pass --allow-unsigned-storage only for unsigned synthetic VM tests)"
-        )
-
-    matched = []
-    target_service = service_name.strip().lower()
-    for inf_path in inf_files:
-        sections, strings = parse_inf(inf_path)
-        for entries in sections.values():
-            for key, value in entries:
-                if key != "addservice":
-                    continue
-                parts = [part.strip() for part in value.split(",")]
-                if len(parts) < 3 or not parts[2]:
-                    continue
-                svc = expand_inf_strings(parts[0], strings)
-                if svc.lower() == target_service:
-                    install_section = expand_inf_strings(parts[2], strings)
-                    matched.append((inf_path, install_section, sections, strings))
-
-    if not matched:
-        raise SystemExit(
-            f"{folder}: no storage .inf defines AddService for '{service_name}'"
-        )
-
-    for inf_path, section_name, sections, strings in matched:
-        section_entries = sections.get(section_name.lower())
-        if section_entries is None:
-            raise SystemExit(
-                f"{inf_path.name}: AddService for '{service_name}' references missing section [{section_name}]"
-            )
-        start_values = [val for key, val in section_entries if key == "starttype"]
-        if not start_values:
-            raise SystemExit(
-                f"{inf_path.name}: [{section_name}] for storage service '{service_name}' does not define StartType"
-            )
-        raw_start = expand_inf_strings(start_values[-1], strings)
-        try:
-            start_type = int(raw_start, 0)
-        except ValueError as exc:
-            raise SystemExit(
-                f"{inf_path.name}: [{section_name}] for storage service '{service_name}' has invalid "
-                f"StartType = {raw_start!r} (must be 0 / BOOT_START; ensure INF tokens are stamped)"
-            ) from exc
-        if start_type != 0:
-            raise SystemExit(
-                f"{inf_path.name}: [{section_name}] for storage service '{service_name}' has "
-                f"StartType = {start_type} (must be 0 / BOOT_START; rebuild the internal-boot storage package)"
-            )
-
-    return sys_files[0]
-
-
-def validate_hal_driver(folder):
-    """Validate that --hal-driver contains .inf, .cat, and HalExtAppleInterruptController.dll."""
-    if not folder.is_dir():
-        raise SystemExit(f"{folder}: HAL driver path is not a directory")
-    files = list_tree_files(folder)
-    if not any(p.suffix.lower() == ".inf" for p in files):
-        raise SystemExit(f"{folder}: HAL driver folder is missing an .inf file")
-    if not any(p.suffix.lower() == ".cat" for p in files):
-        raise SystemExit(f"{folder}: HAL driver folder is missing a .cat catalog file")
-    if not any(p.name.lower() == HAL_EXTENSION_DLL for p in files):
-        raise SystemExit(f"{folder}: HAL driver folder is missing HalExtAppleInterruptController.dll")
+def validate_embedded_pep_packages(drivers_folder: Path | None, *, allow_unsigned: bool = False) -> None:
+    """Validate AppleCpuFreqPep Primitive INF whenever present under a setup drivers folder."""
+    if drivers_folder is None or not drivers_folder.is_dir():
+        return
+    for child in sorted(drivers_folder.iterdir()):
+        if child.is_dir() and child.name.lower() == PEP_PACKAGE_NAME.lower():
+            validate_pep_driver(child, allow_unsigned=allow_unsigned)
 
 
 def parse_size_bytes(raw):
@@ -282,6 +106,22 @@ def main():
     parser.add_argument("--board", required=True, help="the board this is for, such as j813")
     parser.add_argument("--stage2", type=Path, required=True, help="aura's Windows Stage 2 for that board")
     parser.add_argument("--firmware", type=Path, required=True, help="Mu.fd for that board")
+    parser.add_argument(
+        "--firmware-manifest",
+        type=Path,
+        help="optional aurora.mu-firmware.v1 manifest.json (auto-discovered beside --firmware if present)",
+    )
+    parser.add_argument(
+        "--allow-static-gpu-pool",
+        action="store_true",
+        help="allow Mu firmware sealed with static 1 GiB PcdAppleJ813GpuLocalPool=TRUE carveout",
+    )
+    parser.add_argument(
+        "--expected-mu-device",
+        action="append",
+        default=[],
+        help="acceptable Mu manifest device identifier(s) (defaults to --board)",
+    )
     parser.add_argument("--storage-driver", type=Path, required=True, help="folder with the internal SSD driver")
     parser.add_argument("--storage-service", required=True, help="its service name")
     parser.add_argument("--storage-id", required=True, help="the ACPI ID it binds to, such as NTAS2003")
@@ -294,6 +134,11 @@ def main():
         "--hal-driver",
         type=Path,
         help="folder with the AIC HAL extension (HalExtAppleInterruptController.dll, .inf, .cat)",
+    )
+    parser.add_argument(
+        "--pep-driver",
+        type=Path,
+        help="folder with unified AppleCpuFreqPep Primitive INF package for offline WinPE staging",
     )
     parser.add_argument("--drivers", type=Path, required=True, help="folder of drivers for the welcome pages")
     parser.add_argument("--drivers-after-setup", type=Path, help="folder of drivers added when setup ends")
@@ -332,10 +177,25 @@ def main():
     storage_sys = validate_storage_driver(
         args.storage_driver,
         args.storage_service,
+        expected_storage_id=args.storage_id,
+        require_boot_start=True,
         allow_unsigned=args.allow_unsigned_storage,
     )
     if args.hal_driver:
         validate_hal_driver(args.hal_driver)
+    if args.pep_driver:
+        validate_pep_driver(args.pep_driver, allow_unsigned=args.allow_unsigned_storage)
+    validate_embedded_pep_packages(args.drivers, allow_unsigned=args.allow_unsigned_storage)
+    validate_embedded_pep_packages(args.drivers_after_setup, allow_unsigned=args.allow_unsigned_storage)
+
+    expected_mu_devices = {args.board.lower()}
+    expected_mu_devices.update(d.lower() for d in args.expected_mu_device if d)
+    validate_mu_firmware(
+        args.firmware,
+        manifest_path=args.firmware_manifest,
+        expected_devices=expected_mu_devices,
+        allow_static_gpu_pool=args.allow_static_gpu_pool,
+    )
 
     certificates = [read_der_certificate(path) for path in args.certificate]
     root_certificates = [read_der_certificate(path) for path in args.root_certificate]
@@ -391,6 +251,8 @@ def main():
     members.update(tree(args.storage_driver, "windows/winpe/storage/"))
     if args.hal_driver:
         members.update(tree(args.hal_driver, "windows/winpe/halext/"))
+    if args.pep_driver:
+        members.update(tree(args.pep_driver, "windows/winpe/pep/"))
     for name in ("unattend.xml", "drivers.cmd", "SetupComplete.cmd"):
         members["windows/setup/" + name] = windows_text(HERE / "setup" / name)
     members.update(tree(args.drivers, "windows/setup/drivers/"))

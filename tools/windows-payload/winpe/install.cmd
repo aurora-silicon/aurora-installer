@@ -77,6 +77,23 @@ if exist X:\aurora\halext (
   if not exist W:\Windows\System32\HalExtAppleInterruptController.dll (call :stop "The HAL extension could not be copied." & exit /b 1)
 )
 
+if exist X:\aurora\pep (
+  call :step "Adding the CPU frequency PEP driver"
+  Dism /English /Image:W:\ /Add-Driver /Driver:X:\aurora\pep /Recurse /ForceUnsigned >> %LOG% 2>&1
+  if errorlevel 1 (call :stop "The CPU frequency PEP driver could not be added." & exit /b 1)
+  rem Primitive INF with PnpLockdown=1 already locks W:\Windows\System32\drivers\AppleCpuFreqPep.sys
+  rem to TrustedInstaller when DISM copies it; only copy manually if DISM did not place the file.
+  if not exist W:\Windows\System32\drivers\AppleCpuFreqPep.sys (
+    if exist X:\aurora\pep\AppleCpuFreqPep.sys (
+      copy /y X:\aurora\pep\AppleCpuFreqPep.sys W:\Windows\System32\drivers\ >> %LOG% 2>&1
+    ) else (
+      for /r X:\aurora\pep %%f in (AppleCpuFreqPep.sys) do copy /y "%%f" W:\Windows\System32\drivers\AppleCpuFreqPep.sys >> %LOG% 2>&1
+    )
+    if errorlevel 1 (call :stop "The CPU frequency PEP driver could not be copied." & exit /b 1)
+  )
+  if not exist W:\Windows\System32\drivers\AppleCpuFreqPep.sys (call :stop "The CPU frequency PEP driver could not be copied." & exit /b 1)
+)
+
 reg load HKLM\NEWSYS W:\Windows\System32\config\SYSTEM >> %LOG% 2>&1
 if errorlevel 1 (call :stop "The new Windows could not be set up." & exit /b 1)
 set CS_VAL=
@@ -99,6 +116,7 @@ set CRITICAL=HKLM\NEWSYS\%CS%\Control\CriticalDeviceDatabase\acpi#%AURORA_STORAG
 set CLASS={4d36e97b-e325-11ce-bfc1-08002be10318}
 set BOUND=1
 set HAL_BOUND=1
+set PEP_BOUND=1
 reg query %SERVICE% /v Start | find "0x0" >nul || set BOUND=
 call :set %SERVICE% ImagePath REG_EXPAND_SZ "\SystemRoot\System32\drivers\%AURORA_STORAGE_FILE%"
 call :set %DEVICE% Service REG_SZ %AURORA_STORAGE_SERVICE%
@@ -113,9 +131,19 @@ call :set HKLM\NEWSYS\%CS%\Services\mountmgr NoAutoMount REG_DWORD 1
 if exist X:\aurora\halext (
   call :sethal "HKLM\NEWSYS\%CS%\Control\OSExtensionDatabase\VEN_APPL&DEV_0008" HALExtension REG_SZ HalExtAppleInterruptController.dll
 )
+if exist X:\aurora\pep (
+  set PEP_SVC=HKLM\NEWSYS\%CS%\Services\AppleCpuFreqPep
+  call :setpep !PEP_SVC! DisplayName REG_SZ "Apple Silicon CPU Frequency and Power Management PEP"
+  call :setpep !PEP_SVC! ImagePath REG_EXPAND_SZ "\SystemRoot\System32\drivers\AppleCpuFreqPep.sys"
+  call :setpep !PEP_SVC! Group REG_SZ Base
+  call :setpep !PEP_SVC! Type REG_DWORD 1
+  call :setpep !PEP_SVC! Start REG_DWORD 0
+  call :setpep !PEP_SVC! ErrorControl REG_DWORD 1
+)
 reg unload HKLM\NEWSYS >> %LOG% 2>&1 || set BOUND=
 if not defined BOUND (call :stop "The storage driver could not be set to start with Windows." & exit /b 1)
 if not defined HAL_BOUND (call :stop "The HAL extension could not be configured." & exit /b 1)
+if not defined PEP_BOUND (call :stop "The CPU frequency PEP driver could not be configured." & exit /b 1)
 
 call :step "Copying the Aurora drivers"
 robocopy S:\aurora\windows W:\AuroraSetup /e /r:1 /w:1 /np /nfl /ndl >> %LOG% 2>&1
@@ -161,6 +189,10 @@ exit /b 0
 
 :sethal
 reg add %1 /v %2 /t %3 /d %4 /f >> %LOG% 2>&1 || set HAL_BOUND=
+exit /b 0
+
+:setpep
+reg add %1 /v %2 /t %3 /d %4 /f >> %LOG% 2>&1 || set PEP_BOUND=
 exit /b 0
 
 :step
