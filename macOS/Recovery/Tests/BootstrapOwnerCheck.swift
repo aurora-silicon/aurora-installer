@@ -10,26 +10,34 @@ import Foundation
       mode: "source-volume-owner", sourceSystemUUID: sourceID,
       sourceGroupUUID: sourceGroup, ownerUUIDs: [first, second])
     let admins: [String: Any] = ["source-owner": ["GeneratedUID": first]]
-    let sourceInfo: [String: Any] = ["VolumeUUID": sourceID, "APFSVolumeGroupID": sourceGroup]
+    func volume(_ id: String, group: String, role: String = "System") -> [String: Any] {
+      ["VolumeUUID": id, "APFSVolumeGroupID": group, "Roles": [role]]
+    }
+    let sourceInfo = volume(sourceID, group: sourceGroup)
+    func unexpectedUsers(_: String, _: String) -> [String: Any] {
+      fatalError("must not query source ownership without a unique System volume")
+    }
     func users(_ ids: [String]) -> [String: Any] {
       ["Users": ids.map { ["APFSCryptoUserUUID": $0, "VolumeOwner": true] }]
     }
     let result = try RecoveryOwnerResolver.resolve(
       admins: admins, targetUsers: users([]), bootstrap: bootstrap,
-      source: { (sourceInfo, users([first]), []) })
+      sourceSystems: { [sourceInfo] }, sourceUsers: { _, _ in users([first]) })
     precondition(result.username == "source-owner" && result.uuid == UUID(uuidString: first))
     let pending = RecoveryOwner(username: "new-owner", uuid: UUID(uuidString: second)!)
     let firstBoot = try RecoveryOwnerResolver.resolve(
       admins: admins, targetUsers: users([]), bootstrap: bootstrap, pendingAccount: pending,
-      source: { (sourceInfo, users([first]), []) })
+      sourceSystems: { [sourceInfo] }, sourceUsers: { _, _ in users([first]) })
     precondition(firstBoot == result)
     let authorized = try RecoveryOwnerResolver.resolve(
       admins: admins, targetUsers: users([second]), bootstrap: bootstrap, pendingAccount: pending,
-      source: { fatalError("authorized recovery account must not fall back to source") })
+      sourceSystems: { fatalError("authorized recovery account must not fall back to source") },
+      sourceUsers: unexpectedUsers)
     precondition(authorized == pending)
     let actualTarget = try RecoveryOwnerResolver.resolve(
       admins: admins, targetUsers: users([first]), bootstrap: bootstrap,
-      source: { fatalError("target owner must not query source") })
+      sourceSystems: { fatalError("target owner must not query source") },
+      sourceUsers: unexpectedUsers)
     precondition(result == actualTarget)
     func refused(_ work: () throws -> RecoveryOwner) {
       do {
@@ -40,38 +48,30 @@ import Foundation
     refused {
       try RecoveryOwnerResolver.resolve(
         admins: admins, targetUsers: users([first]), bootstrap: nil, pendingAccount: pending,
-        source: { fatalError("pending account requires explicitly configured bootstrap") })
+        sourceSystems: { fatalError("pending account requires explicitly configured bootstrap") },
+        sourceUsers: unexpectedUsers)
     }
     refused {
       try RecoveryOwnerResolver.resolve(
         admins: ["forged": ["GeneratedUID": second]], targetUsers: users([]), bootstrap: bootstrap,
-        source: { (sourceInfo, users([first]), []) })
+        sourceSystems: { [sourceInfo] }, sourceUsers: { _, _ in users([first]) })
     }
     refused {
       try RecoveryOwnerResolver.resolve(
         admins: admins, targetUsers: users([]), bootstrap: bootstrap,
-        source: { throw RecoveryOwnerError.noOwner })
-    }
-    refused {
-      try RecoveryOwnerResolver.resolve(
-        admins: admins, targetUsers: users([]), bootstrap: bootstrap,
-        source: { (["VolumeUUID": second, "APFSVolumeGroupID": sourceGroup], users([first]), []) })
-    }
-    refused {
-      try RecoveryOwnerResolver.resolve(
-        admins: admins, targetUsers: users([]), bootstrap: bootstrap,
-        source: { (["VolumeUUID": sourceID, "APFSVolumeGroupID": second], users([first]), []) })
+        sourceSystems: { throw RecoveryOwnerError.noOwner }, sourceUsers: unexpectedUsers)
     }
     refused {
       try RecoveryOwnerResolver.resolve(
         admins: ["one": ["GeneratedUID": first], "two": ["GeneratedUID": second]],
         targetUsers: users([]), bootstrap: bootstrap,
-        source: { (sourceInfo, users([first, second]), []) })
+        sourceSystems: { [sourceInfo] }, sourceUsers: { _, _ in users([first, second]) })
     }
     refused {
       try RecoveryOwnerResolver.resolve(
         admins: admins, targetUsers: users([]), bootstrap: nil,
-        source: { fatalError("implicit source fallback must not run") })
+        sourceSystems: { fatalError("implicit source fallback must not run") },
+        sourceUsers: unexpectedUsers)
     }
     let unregistered = BootstrapAuthorization(
       mode: "source-volume-owner", sourceSystemUUID: sourceID,
@@ -79,43 +79,49 @@ import Foundation
     refused {
       try RecoveryOwnerResolver.resolve(
         admins: admins, targetUsers: users([]), bootstrap: unregistered,
-        source: { (sourceInfo, users([first]), []) })
+        sourceSystems: { [sourceInfo] }, sourceUsers: { _, _ in users([first]) })
     }
-    let snapshot = "55555555-5555-4555-8555-555555555555"
-    let legacy = BootstrapAuthorization(
-      mode: "source-volume-owner", sourceSystemUUID: snapshot,
-      sourceGroupUUID: sourceGroup, ownerUUIDs: [first])
+    // The old System (or a legacy boot snapshot) is gone. Only the
+    // current System in this group may be used to find the Data volume.
+    let currentID = "AAAAAAAA-5555-4555-8555-555555555555"
+    let current = volume(currentID.lowercased(), group: sourceGroup)
+    let foreign = volume(sourceID, group: second)
+    let data = volume(first, group: sourceGroup, role: "Data")
     let migrated = try RecoveryOwnerResolver.resolve(
-      admins: admins, targetUsers: users([]), bootstrap: legacy,
-      source: { (sourceInfo, users([first]), [snapshot]) })
+      admins: admins, targetUsers: users([]), bootstrap: bootstrap,
+      sourceSystems: { [foreign, data, current] },
+      sourceUsers: { system, group in
+        precondition(system == currentID && group == sourceGroup)
+        return users([first])
+      })
     precondition(migrated == result)
-    refused {
-      try RecoveryOwnerResolver.resolve(
-        admins: admins, targetUsers: users([]), bootstrap: legacy,
-        source: { (sourceInfo, users([first]), []) })
+    for candidates in [
+      [], [foreign], [data], [current, sourceInfo], [volume("invalid", group: sourceGroup)],
+      [volume("00000000-0000-0000-0000-000000000000", group: sourceGroup)],
+    ] {
+      refused {
+        try RecoveryOwnerResolver.resolve(
+          admins: admins, targetUsers: users([]), bootstrap: bootstrap,
+          sourceSystems: { candidates }, sourceUsers: unexpectedUsers)
+      }
     }
     refused {
       try RecoveryOwnerResolver.resolve(
-        admins: admins, targetUsers: users([]), bootstrap: legacy,
-        source: {
-          (["VolumeUUID": sourceID, "APFSVolumeGroupID": second], users([first]), [snapshot])
-        })
+        admins: admins, targetUsers: users([]), bootstrap: bootstrap,
+        sourceSystems: { [current] }, sourceUsers: { _, _ in throw RecoveryOwnerError.noOwner })
     }
-    let system = sourceInfo.merging(["Roles": ["System"]]) { _, new in new }
-    let data = sourceInfo.merging(["Roles": ["Data"]]) { _, new in new }
-    let selectedSystem = try RecoveryOwnerResolver.sourceSystem(
-      group: sourceGroup, candidates: [data, system])
-    precondition(selectedSystem["VolumeUUID"] as? String == sourceID)
-    do {
-      _ = try RecoveryOwnerResolver.sourceSystem(group: sourceGroup, candidates: [system, system])
-      fatalError("duplicate System volumes must be rejected")
-    } catch {}
-    precondition(
-      RecoveryOwnerResolver.snapshotUUIDs([
-        "Snapshots": [["SnapshotUUID": snapshot], ["SnapshotUUID": "invalid"]]
-      ]) == [snapshot])
+    for records in [
+      users([]), users([second]),
+      ["Users": [["APFSCryptoUserUUID": first, "VolumeOwner": false]]],
+    ] {
+      refused {
+        try RecoveryOwnerResolver.resolve(
+          admins: admins, targetUsers: users([]), bootstrap: bootstrap,
+          sourceSystems: { [current] }, sourceUsers: { _, _ in records })
+      }
+    }
     print(
-      "PASS explicit bootstrap, target precedence, forged/missing/changed/ambiguous source rejection"
+      "PASS explicit bootstrap, target precedence, replaced System, group and owner checks"
     )
   }
 }

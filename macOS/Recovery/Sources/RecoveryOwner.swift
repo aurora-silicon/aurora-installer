@@ -80,7 +80,8 @@ enum RecoveryOwnerResolver {
   static func resolve(
     admins: [String: Any], targetUsers: [String: Any], bootstrap: BootstrapAuthorization?,
     pendingAccount: RecoveryOwner? = nil,
-    source: () throws -> (info: [String: Any], users: [String: Any], snapshots: Set<String>)
+    sourceSystems: () throws -> [[String: Any]],
+    sourceUsers: (_ systemUUID: String, _ groupUUID: String) throws -> [String: Any]
   ) throws -> RecoveryOwner {
     if let pendingAccount, isOwner(pendingAccount, users: targetUsers) {
       return pendingAccount
@@ -94,15 +95,14 @@ enum RecoveryOwnerResolver {
     } catch RecoveryOwnerError.noOwner {
       guard let bootstrap else { throw RecoveryOwnerError.noOwner }
       try bootstrap.validate()
-      let observed = try source()
-      guard let actual = (observed.info["VolumeUUID"] as? String)?.uppercased(),
-        UUID(uuidString: actual) != nil,
-        actual == bootstrap.sourceSystemUUID
-          || observed.snapshots.contains(bootstrap.sourceSystemUUID),
-        (observed.info["APFSVolumeGroupID"] as? String)?.uppercased() == bootstrap.sourceGroupUUID
-      else { throw RecoveryOwnerError.noOwner }
+      // A macOS update can replace the System volume or retire a recorded
+      // snapshot. Resolve the current System in the recorded group and
+      // check the authorized owner on its paired Data volume.
+      let group = bootstrap.sourceGroupUUID
+      let system = try sourceSystem(group: group, candidates: sourceSystems())
+      let pairedUsers = try sourceUsers(system, group)
       let allowed = Set(bootstrap.ownerUUIDs)
-      let users = (observed.users["Users"] as? [[String: Any]] ?? []).filter {
+      let users = (pairedUsers["Users"] as? [[String: Any]] ?? []).filter {
         guard let id = $0["APFSCryptoUserUUID"] as? String else { return false }
         return allowed.contains(id.uppercased())
       }
@@ -112,22 +112,14 @@ enum RecoveryOwnerResolver {
 
   static func sourceSystem(
     group: String, candidates: [[String: Any]]
-  ) throws -> [String: Any] {
+  ) throws -> String {
     let matches = candidates.filter {
       ($0["APFSVolumeGroupID"] as? String)?.uppercased() == group
         && ($0["Roles"] as? [String] ?? []).contains("System")
     }
-    guard matches.count == 1 else { throw RecoveryOwnerError.noOwner }
-    return matches[0]
-  }
-
-  static func snapshotUUIDs(_ listing: [String: Any]) -> Set<String> {
-    Set(
-      (listing["Snapshots"] as? [[String: Any]] ?? []).compactMap {
-        guard let raw = ($0["SnapshotUUID"] ?? $0["APFSSnapshotUUID"]) as? String,
-          let uuid = UUID(uuidString: raw)
-        else { return nil }
-        return uuid.uuidString
-      })
+    guard matches.count == 1, let id = matches[0]["VolumeUUID"] as? String,
+      let uuid = UUID(uuidString: id), uuid.uuidString != "00000000-0000-0000-0000-000000000000"
+    else { throw RecoveryOwnerError.noOwner }
+    return uuid.uuidString
   }
 }

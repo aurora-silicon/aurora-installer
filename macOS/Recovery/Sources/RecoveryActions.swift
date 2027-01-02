@@ -283,8 +283,7 @@ enum RecoveryActions {
     let owner = try RecoveryOwnerResolver.resolve(
       admins: admins, targetUsers: cryptoUsers, bootstrap: bootstrap,
       pendingAccount: pendingAccount,
-      source: {
-        guard let bootstrap else { throw RecoveryOwnerError.noOwner }
+      sourceSystems: {
         let bytes = try run("/usr/sbin/diskutil", ["apfs", "list", "-plist"])
         guard
           let tree = try PropertyListSerialization.propertyList(from: bytes, format: nil)
@@ -305,33 +304,18 @@ enum RecoveryActions {
             candidates.append(info)
           }
         }
-        let info = try RecoveryOwnerResolver.sourceSystem(
-          group: bootstrap.sourceGroupUUID, candidates: candidates)
-        guard let id = info["VolumeUUID"] as? String else { throw RecoveryOwnerError.noOwner }
-        var snapshots = Set<String>()
-        if id.uppercased() != bootstrap.sourceSystemUUID {
-          if (info["MountPoint"] as? String)?.isEmpty != false {
-            try run("/usr/sbin/diskutil", ["mount", "readOnly", id])
-          }
-          let bytes = try run("/usr/sbin/diskutil", ["apfs", "listSnapshots", id, "-plist"])
-          guard
-            let listing = try PropertyListSerialization.propertyList(from: bytes, format: nil)
-              as? [String: Any]
-          else { throw RecoveryOwnerError.noOwner }
-          snapshots = RecoveryOwnerResolver.snapshotUUIDs(listing)
-          guard snapshots.contains(bootstrap.sourceSystemUUID) else {
-            throw RecoveryOwnerError.noOwner
-          }
-        }
+        return candidates
+      },
+      sourceUsers: { system, group in
         let sourceDataUUID = try RecoveryAccountInstaller.pairedDataUUID(
-          systemUUID: id.uppercased(), groupUUID: bootstrap.sourceGroupUUID)
+          systemUUID: system, groupUUID: group)
         let data = try run(
           "/usr/sbin/diskutil", ["apfs", "listUsers", sourceDataUUID, "-plist"])
         guard
           let users = try PropertyListSerialization.propertyList(from: data, format: nil)
             as? [String: Any]
         else { throw RecoveryOwnerError.noOwner }
-        return (info, users, snapshots)
+        return users
       })
     InstallerLog.shared.append("Authorizing owner: \(owner.username) (\(owner.uuid.uuidString))")
     return owner
