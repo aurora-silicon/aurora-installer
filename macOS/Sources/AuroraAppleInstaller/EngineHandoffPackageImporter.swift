@@ -51,6 +51,10 @@
     /// its AEA1 header directly against Apple's CDN and verifies all segments
     /// through Apple's FCS key, falling back to Apple's CDN on any mismatch.
     public let stubRecoveryPrefetchURL: URL?
+    /// Root filesystem chosen for a fresh installation (`.btrfs` by default).
+    public let rootFilesystem: RootFilesystemChoice
+    /// Whether an APFS root installation uses native APFS FileVault encryption.
+    public let apfsRootEncrypted: Bool
 
     public init(
       packageURL: URL,
@@ -72,12 +76,16 @@
       stubOverride: StubOverrideChoice? = nil,
       developerInstallMode: DeveloperInstallMode? = nil,
       developerStubName: String? = nil,
-      stubRecoveryPrefetchURL: URL? = nil
+      stubRecoveryPrefetchURL: URL? = nil,
+      rootFilesystem: RootFilesystemChoice = .btrfs,
+      apfsRootEncrypted: Bool = false
     ) {
       self.stubOverride = stubOverride
       self.developerInstallMode = developerInstallMode
       self.developerStubName = developerStubName
       self.stubRecoveryPrefetchURL = stubRecoveryPrefetchURL
+      self.rootFilesystem = rootFilesystem
+      self.apfsRootEncrypted = rootFilesystem == .apfs ? apfsRootEncrypted : false
       self.packageURL = packageURL
       self.manifestURL = manifestURL
       self.requestURL = requestURL
@@ -365,7 +373,9 @@
         stubOverride: request.stubOverride,
         developerInstallMode: request.developerInstallMode,
         developerStubName: request.developerStubName,
-        stubRecoveryPrefetchURL: stubRecoveryPrefetchURL
+        stubRecoveryPrefetchURL: stubRecoveryPrefetchURL,
+        rootFilesystem: request.rootFilesystem ?? .btrfs,
+        apfsRootEncrypted: request.apfsRootEncrypted ?? false
       )
     }
 
@@ -483,7 +493,9 @@
         developerStubName: request.developerStubName,
         stubRecoveryPrefetchURL: manifest.stubRecoveryPrefetch.map {
           package.appendingPathComponent($0.fileName)
-        })
+        },
+        rootFilesystem: request.rootFilesystem ?? .btrfs,
+        apfsRootEncrypted: request.apfsRootEncrypted ?? false)
     }
 
     private func readRetainedFile(
@@ -869,12 +881,20 @@
         if object?["stub_override"] != nil { allowedKeys.insert("stub_override") }
         if object?["developer_install_mode"] != nil { allowedKeys.insert("developer_install_mode") }
         if object?["developer_stub_name"] != nil { allowedKeys.insert("developer_stub_name") }
+        if object?["root_filesystem"] != nil { allowedKeys.insert("root_filesystem") }
+        if object?["apfs_root_encrypted"] != nil { allowedKeys.insert("apfs_root_encrypted") }
         _ = try exactObject(
           data,
           keys: allowedKeys,
           error: .invalidRequest
         )
         let request = try JSONDecoder().decode(ImportedRequest.self, from: data)
+        if request.rootFilesystem != nil || request.apfsRootEncrypted != nil {
+          guard request.operation == "install",
+            ["free", "resize"].contains(request.candidateKind),
+            request.rootFilesystem == .apfs
+          else { throw EngineHandoffImportError.invalidRequest }
+        }
         if let stubOverride = request.stubOverride {
           guard stubOverride.isWellFormed, request.operation == "install",
             ["free", "resize"].contains(request.candidateKind)
@@ -1225,6 +1245,8 @@
     let stubOverride: StubOverrideChoice?
     let developerInstallMode: DeveloperInstallMode?
     let developerStubName: String?
+    let rootFilesystem: RootFilesystemChoice?
+    let apfsRootEncrypted: Bool?
 
     enum CodingKeys: String, CodingKey {
       case format
@@ -1242,6 +1264,8 @@
       case stubOverride = "stub_override"
       case developerInstallMode = "developer_install_mode"
       case developerStubName = "developer_stub_name"
+      case rootFilesystem = "root_filesystem"
+      case apfsRootEncrypted = "apfs_root_encrypted"
     }
   }
 

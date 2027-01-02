@@ -20,6 +20,9 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
   /// Nil hides the Encryption row (a build or plan without the option).
   let encryption: Binding<Bool>?
   let encryptionEnabled: Bool
+  /// Nil hides the experimental APFS root toggle (Reset / Stage 1 update).
+  var experimentalAPFSRoot: Binding<Bool>? = nil
+  var experimentalAPFSRootEnabled = true
   /// Developer mode (or a plan that permits a host proxy) adds the fixed
   /// Startup security row. Not a choice here, so it has no toggle.
   var developerMode = false
@@ -39,7 +42,7 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
   var body: some View {
     VStack(alignment: .leading, spacing: Space.m) {
       summaryTable
-      if visibleEncryption != nil || installStats != nil {
+      if visibleEncryption != nil || experimentalAPFSRoot != nil || installStats != nil {
         InstallerCard(padding: 0) {
           VStack(alignment: .leading, spacing: 0) {
             if let visibleEncryption {
@@ -51,7 +54,27 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
               .padding(.horizontal, Space.l)
               .padding(.vertical, Space.s)
             }
-            if visibleEncryption != nil, installStats != nil {
+            if visibleEncryption != nil, experimentalAPFSRoot != nil {
+              Divider().padding(.leading, Space.l)
+            }
+            if let experimentalAPFSRoot {
+              VStack(alignment: .leading, spacing: Space.xs) {
+                OptionToggleRow(
+                  title: "APFS Root (Super Experimental)",
+                  isOn: experimentalAPFSRoot
+                )
+                .disabled(!experimentalAPFSRootEnabled)
+                if experimentalAPFSRoot.wrappedValue {
+                  Text(apfsExperimentalCaption)
+                    .font(InstallerTheme.caption)
+                    .foregroundStyle(flavour.palette.secondaryText.color)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+              }
+              .padding(.horizontal, Space.l)
+              .padding(.vertical, Space.s)
+            }
+            if (visibleEncryption != nil || experimentalAPFSRoot != nil), installStats != nil {
               Divider().padding(.leading, Space.l)
             }
             if let installStats {
@@ -124,6 +147,18 @@ struct ReadyToInstallView<Acknowledgement: View>: View {
 
   private var visibleEncryption: Binding<Bool>? {
     flavour.showsVisibleEncryptionOption ? encryption : nil
+  }
+
+  private var apfsExperimentalCaption: String {
+    let base =
+      "Super experimental: installs Linux into a separate APFS container instead of Btrfs. "
+      + "Data loss or reinstallation may be required."
+    if encryption?.wrappedValue == true {
+      return base
+        + " Native APFS FileVault will encrypt the volume using your Mac login password "
+        + "(enter it when starting Linux)."
+    }
+    return base
   }
 
   private var systemValue: String {

@@ -325,6 +325,7 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
   private var releaseConfiguration: InstallerReleaseConfiguration?
   private let buildProfile = InstallerBuildProfile.current
   private var encryptLinuxDisk = true
+  private var rootFilesystem: RootFilesystemChoice = .btrfs
   private var installStatsChoice: Bool?
   private var selectedLane = ReleaseChannel.stable.rawValue
   private let prefetch: PayloadPrefetchOrchestrator
@@ -1217,6 +1218,10 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     lock.withLock { encryptLinuxDisk = buildProfile.allowsEncryption ? encrypt : false }
   }
 
+  func setRootFilesystem(_ choice: RootFilesystemChoice) {
+    lock.withLock { rootFilesystem = choice }
+  }
+
   func cancelPayloadPrefetch() {
     let payload = lock.withLock {
       defer { plannedPayload = nil }
@@ -1544,18 +1549,27 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
     }
 
     let workspace = try installerWorkspace()
-    let (lane, sharesStats) = lock.withLock { (selectedLane, installStatsChoice) }
+    let (lane, sharesStats, chosenRootFilesystem) = lock.withLock {
+      (selectedLane, installStatsChoice, rootFilesystem)
+    }
+    let effectiveRootFilesystem: RootFilesystemChoice =
+      operation == .install && prepared.review.plan.candidateKind != "reinstall"
+      ? chosenRootFilesystem : .btrfs
+    let apfsRootEncrypted = effectiveRootFilesystem == .apfs && encryptLinuxDisk
+    // Native APFS FileVault provides encryption for APFS root installs, so
+    // Linux first-boot must not attempt LUKS2 conversion on top of APFS.
+    let installConfEncrypt = effectiveRootFilesystem == .apfs ? false : encryptLinuxDisk
     let (keyboard, keymap) = await MainActor.run {
       (currentKeyboardLayout(), currentKeyboardKeymap())
     }
     let conf: InstallConf
     do {
       conf = try InstallConf(
-        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard, keymap: keymap,
+        encrypt: installConfEncrypt, lane: lane, keyboard: keyboard, keymap: keymap,
         bootMode: bootMode, sharesStats: sharesStats)
     } catch InstallConfError.documentTooLarge {
       conf = try InstallConf(
-        encrypt: encryptLinuxDisk, lane: lane, keyboard: keyboard,
+        encrypt: installConfEncrypt, lane: lane, keyboard: keyboard,
         bootMode: bootMode, sharesStats: sharesStats)
     }
     let pendingStore = try Self.pendingJobStore()
@@ -1606,7 +1620,9 @@ final class LiveInstallerEnvironment: InstallerEnvironment, @unchecked Sendable 
               journalProgress: journal,
               jobContext: jobContext,
               stubRecoveryPrefetchURL: prefetchedRecovery,
-              deferredPayloadStagingDirectory: deferredStagingDirectory
+              deferredPayloadStagingDirectory: deferredStagingDirectory,
+              rootFilesystem: effectiveRootFilesystem,
+              apfsRootEncrypted: apfsRootEncrypted
             )
           case .updateBootLoader, .startHelperToResume:
             throw InstallerAppError.approvalUnavailable

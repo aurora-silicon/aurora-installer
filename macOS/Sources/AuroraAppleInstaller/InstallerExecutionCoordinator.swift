@@ -24,7 +24,9 @@
       journalProgress: (@Sendable (Data) -> Void)? = nil,
       jobContext: InstallerJobExecutionContext? = nil,
       stubRecoveryPrefetchURL: URL? = nil,
-      deferredPayloadStagingDirectory: URL? = nil
+      deferredPayloadStagingDirectory: URL? = nil,
+      rootFilesystem: RootFilesystemChoice = .btrfs,
+      apfsRootEncrypted: Bool = false
     ) async throws -> InstallerExecutionProgress {
       try await execute(
         prepared,
@@ -36,7 +38,9 @@
         journalProgress: journalProgress,
         jobContext: jobContext,
         stubRecoveryPrefetchURL: stubRecoveryPrefetchURL,
-        deferredPayloadStagingDirectory: deferredPayloadStagingDirectory
+        deferredPayloadStagingDirectory: deferredPayloadStagingDirectory,
+        rootFilesystem: rootFilesystem,
+        apfsRootEncrypted: apfsRootEncrypted
       )
     }
 
@@ -95,7 +99,9 @@
       journalProgress: (@Sendable (Data) -> Void)?,
       jobContext: InstallerJobExecutionContext?,
       stubRecoveryPrefetchURL: URL? = nil,
-      deferredPayloadStagingDirectory: URL? = nil
+      deferredPayloadStagingDirectory: URL? = nil,
+      rootFilesystem: RootFilesystemChoice = .btrfs,
+      apfsRootEncrypted: Bool = false
     ) async throws -> InstallerExecutionProgress {
       let submitter = try AuthenticatedEngineXPCSubmitter(
         machServiceName: configuration.helperMachServiceName,
@@ -126,7 +132,9 @@
         developerStage1URL: prepared.developerStage1URL,
         developerStage2URL: prepared.developerStage2URL,
         stubRecoveryPrefetchURL: stubRecoveryPrefetchURL,
-        deferredPayloadStagingDirectory: deferredPayloadStagingDirectory
+        deferredPayloadStagingDirectory: deferredPayloadStagingDirectory,
+        rootFilesystem: rootFilesystem,
+        apfsRootEncrypted: apfsRootEncrypted
       )
       return try await execute(
         prepared,

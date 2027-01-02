@@ -960,6 +960,12 @@ struct OnePageInstallerView: View {
               get: { session.encryptLinuxDisk }, set: { session.setEncryptLinuxDisk($0) })
             : nil,
           encryptionEnabled: !locked && !session.isBusy && !session.isEditingSize,
+          experimentalAPFSRoot: !plan.preservesStage1 && !plan.updatesBootLoader
+            ? Binding(
+              get: { session.rootFilesystem == .apfs },
+              set: { session.setRootFilesystem($0 ? .apfs : .btrfs) })
+            : nil,
+          experimentalAPFSRootEnabled: !locked && !session.isBusy && !session.isEditingSize,
           developerMode: developerModeTurnOff != nil || plan.permitsHostProxy,
           onChangeSystem: locked || !flavour.allowsDistributionPicker ? nil : onChooseSystem,
           onChangeSpace: locked ? nil : { showsReview = false },

@@ -36,6 +36,9 @@
         RemovalSnapshot.self, from: journal.readEvidence("native-os-partition-baseline"))
       expected.partitions.append(contentsOf: parts.partitions)
       expected.partitions.sort { $0.offset < $1.offset }
+      if let apfsContainer = parts.apfsRootContainer {
+        expected.containers.append(apfsContainer)
+      }
       // Disk Arbitration reports the new ESP's FAT label only after the partition
       // receipt was recorded, as the ESP and image stages already admit.
       guard parts.plan == approved.planDigest, parts.partitions.count == 3,
