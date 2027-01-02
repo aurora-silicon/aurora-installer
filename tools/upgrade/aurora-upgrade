@@ -1036,6 +1036,186 @@ class Upgrade:
     def state_path(self):
         return f"{self.backups}/{self.container}-state.json"
 
+    def backup_id_name(self):
+        return f".{self.container}-backup-id"
+
+    def backup_id_path(self):
+        return f"{self.backups}/{self.backup_id_name()}"
+
+    @staticmethod
+    def is_valid_backup_id(value):
+        return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{32}", value))
+
+    @staticmethod
+    def is_valid_fs_uuid(value):
+        return (
+            isinstance(value, str)
+            and 0 < len(value) <= 64
+            and value.strip() == value
+            and not any(
+                ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in "/\\"
+                for ch in value
+            )
+        )
+
+    @staticmethod
+    def backup_fs_uuid(directory):
+        if sys.platform != "linux":
+            return None
+        try:
+            result = subprocess.run(
+                ["findmnt", "-n", "-o", "UUID", "-T", directory],
+                capture_output=True,
+                text=True,
+            )
+        except (OSError, UnicodeError):
+            return None
+        if result.returncode != 0:
+            return None
+        lines = result.stdout.splitlines()
+        if len(lines) != 1:
+            return None
+        fs_uuid = lines[0].strip()
+        if not Upgrade.is_valid_fs_uuid(fs_uuid):
+            return None
+        return fs_uuid
+
+    def create_backup_identity(self):
+        os.makedirs(self.backups, mode=0o700, exist_ok=True)
+        token = uuid.uuid4().hex
+        marker_name = self.backup_id_name()
+        tmp_name = f"{marker_name}.tmp"
+        cloexec = getattr(os, "O_CLOEXEC", 0)
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | cloexec
+        tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec
+        created_tmp = False
+        dir_fd = os.open(str(self.backups), dir_flags)
+        try:
+            dir_stat = os.fstat(dir_fd)
+            try:
+                fd = os.open(tmp_name, tmp_flags, 0o600, dir_fd=dir_fd)
+            except FileExistsError:
+                st = os.stat(tmp_name, dir_fd=dir_fd, follow_symlinks=False)
+                if not stat.S_ISREG(st.st_mode):
+                    raise
+                os.unlink(tmp_name, dir_fd=dir_fd)
+                fd = os.open(tmp_name, tmp_flags, 0o600, dir_fd=dir_fd)
+            created_tmp = True
+            payload = f"{token}\n".encode("utf-8")
+            view = memoryview(payload)
+            try:
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("short write creating backup identity marker")
+                    view = view[written:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp_name, marker_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            created_tmp = False
+            os.fsync(dir_fd)
+            resolved = os.path.realpath(self.backups)
+            try:
+                same_dir = os.path.samestat(dir_stat, os.stat(resolved))
+            except OSError:
+                same_dir = False
+            fs_uuid = self.backup_fs_uuid(resolved) if same_dir else None
+            if fs_uuid is not None:
+                try:
+                    if not os.path.samestat(dir_stat, os.stat(resolved)):
+                        fs_uuid = None
+                except OSError:
+                    fs_uuid = None
+        except BaseException:
+            if created_tmp:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+            raise
+        finally:
+            os.close(dir_fd)
+        return token, fs_uuid
+
+    def unconfirmed_backup_storage_error(self, state):
+        path = self.state_path()
+        status = "Rollback verified. " if state.get("rollback_verified") else ""
+        return Stop(
+            f"{status}Kept the recovery record at {path}. Cannot confirm the original backup storage. "
+            "Keep the backups. If the original disk already finished rollback, reconnect it at the "
+            "staging path and retry cancellation there. If rollback ran from a copy or the original "
+            "disk is lost, keep this record for manual review and check the original disk before "
+            "starting another upgrade."
+        )
+
+    def verify_backup_identity(self, state, dir_fd):
+        has_id = "backup_id" in state
+        has_fs_uuid = "backup_fs_uuid" in state
+        if not has_id and not has_fs_uuid:
+            return
+        matched = True
+        if has_id:
+            expected_id = state["backup_id"]
+            if not self.is_valid_backup_id(expected_id):
+                matched = False
+            else:
+                try:
+                    fd = os.open(
+                        self.backup_id_name(),
+                        os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_NONBLOCK", 0)
+                        | getattr(os, "O_CLOEXEC", 0),
+                        dir_fd=dir_fd,
+                    )
+                except OSError:
+                    matched = False
+                else:
+                    try:
+                        st = os.fstat(fd)
+                        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 64:
+                            matched = False
+                        else:
+                            buf = bytearray()
+                            while len(buf) <= 64:
+                                chunk = os.read(fd, 65 - len(buf))
+                                if not chunk:
+                                    break
+                                buf.extend(chunk)
+                            if not (0 < len(buf) <= 64):
+                                matched = False
+                            else:
+                                raw = bytes(buf)
+                                matched = raw.decode("utf-8").rstrip("\r\n") == expected_id
+                    except (OSError, UnicodeDecodeError):
+                        matched = False
+                    finally:
+                        os.close(fd)
+        if matched and has_fs_uuid:
+            expected_uuid = state["backup_fs_uuid"]
+            if not self.is_valid_fs_uuid(expected_uuid):
+                matched = False
+            else:
+                try:
+                    dir_stat = os.fstat(dir_fd)
+                    resolved = os.path.realpath(self.backups)
+                    same_dir = os.path.samestat(dir_stat, os.stat(resolved))
+                except OSError:
+                    same_dir = False
+                if same_dir:
+                    actual_uuid = self.backup_fs_uuid(resolved)
+                    try:
+                        same_dir = os.path.samestat(dir_stat, os.stat(resolved))
+                    except OSError:
+                        same_dir = False
+                    matched = same_dir and actual_uuid == expected_uuid
+                else:
+                    matched = False
+        if not matched:
+            raise self.unconfirmed_backup_storage_error(state)
+
     def save_state(self, data):
         os.makedirs(self.backups, mode=0o700, exist_ok=True)
         tmp = self.state_path() + ".tmp"
@@ -1089,6 +1269,10 @@ class Upgrade:
                 "source_firmware" not in state or not isinstance(state["source_build"], str)
                 or not re.fullmatch(r"[A-Za-z0-9]+", state["source_build"])):
             raise Stop(message)
+        if "backup_id" in state and not self.is_valid_backup_id(state["backup_id"]):
+            raise Stop(message)
+        if "backup_fs_uuid" in state and not self.is_valid_fs_uuid(state["backup_fs_uuid"]):
+            raise Stop(message)
         if "policy_digest" in state:
             if (state.get("group") != self.group or state.get("source_firmware", self.old) != self.old
                     or (state["retired_policy"] and "policy_action" not in state)):
@@ -1098,12 +1282,33 @@ class Upgrade:
             raise Stop(message)
         return state
 
-    def remove_state(self):
+    def remove_state(self, state=None):
+        path = self.state_path()
+        has_identity = state is not None and ("backup_id" in state or "backup_fs_uuid" in state)
         try:
-            os.remove(self.state_path())
-            self.sync_state_dir()
-        except FileNotFoundError:
-            pass
+            dir_fd = os.open(self.backups, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+        except OSError as e:
+            if has_identity:
+                raise self.unconfirmed_backup_storage_error(state) from e
+            if isinstance(e, FileNotFoundError):
+                return
+            raise
+        try:
+            if state is not None:
+                self.verify_backup_identity(state, dir_fd)
+            try:
+                os.unlink(os.path.basename(path), dir_fd=dir_fd)
+            except FileNotFoundError:
+                if state is None:
+                    return
+            if state is not None and "backup_id" in state:
+                try:
+                    os.unlink(self.backup_id_name(), dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
     def run_helper(self, cmd, **kw):
         return subprocess.run(cmd, pass_fds=self.writer_fds, **kw)
@@ -1827,7 +2032,7 @@ class Upgrade:
                     self.sync_directory(JOURNAL_DIR)
                 except OSError as e:
                     raise Stop("Cannot clear pending startup restoration. Keep the recovery record.") from e
-        self.remove_state()
+        self.remove_state(state)
 
     def _rollback_staging(self):
         if self.run("rollback", "--commit"):
@@ -1858,12 +2063,14 @@ class Upgrade:
         # the source first so a retry cannot treat that as a legacy upgrade.
         if self.read_journal(allow_missing=True) is not None:
             raise Stop("A firmware journal appeared before staging. Keep the backups and check the pending update.")
+        backup_id, fs_uuid = self.create_backup_identity()
         state = {
             "container": self.container,
             "name": self.name,
             "group": self.group,
             "source_firmware": self.old,
             "source_build": self.source_build,
+            "backup_id": backup_id,
             "policy_digest": self.policy_digest,
             "stage_only": self.stage_only,
             "original_default": self.default,
@@ -1871,6 +2078,8 @@ class Upgrade:
             "switched_default": False,
             "retired_policy": False,
         }
+        if fs_uuid:
+            state["backup_fs_uuid"] = fs_uuid
         self.save_state(state)
         self.require_default(self.default, staged=True)
         if "state: armed" in self.state and self.run("disarm", "--commit"):
