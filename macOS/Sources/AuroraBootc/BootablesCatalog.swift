@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 #if canImport(FoundationNetworking)
@@ -46,7 +47,7 @@ public struct BootablesCatalog: Codable, Sendable, Equatable {
   public static func fetch(
     from url: URL = defaultURL,
     session: URLSession = .shared,
-    expectedDigest: SHA256Digest? = nil
+    expectedDigest: String? = nil
   ) async throws -> BootablesCatalog {
     guard Self.isAllowedCatalogURL(url), let host = url.host?.lowercased() else {
       throw BootablesError.invalidCatalogURL
@@ -85,12 +86,36 @@ public struct BootablesCatalog: Codable, Sendable, Equatable {
     return try decode(from: data)
   }
 
+  /// Returns the canonical `sha256:<64 lowercase hex>` form for a digest
+  /// supplied either bare or with the `sha256:` prefix.
+  public static func normalizedDigest(_ value: String) -> String? {
+    let canonical = value.hasPrefix("sha256:") ? value : "sha256:" + value
+    let bytes = Array(canonical.utf8)
+    guard bytes.count == 71, bytes.starts(with: Array("sha256:".utf8)),
+      bytes.dropFirst(7).allSatisfy({ byte in
+        (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)
+      })
+    else { return nil }
+    return canonical
+  }
+
+  static func isValidDigest(_ value: String) -> Bool {
+    value.hasPrefix("sha256:") && normalizedDigest(value) == value
+  }
+
+  public static func digest(of data: Data) -> String {
+    "sha256:" + SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+  }
+
   /// Verifies a catalog payload against an explicitly pinned SHA-256 digest
   /// before decoding it. A pin lets a caller or maintainer bind the catalog
   /// to an exact reviewed revision.
-  public static func verify(_ data: Data, expectedDigest: SHA256Digest) throws {
-    guard SHA256Digest(hashing: data) == expectedDigest else {
-      throw BootablesError.catalogDigestMismatch(expectedDigest.rawValue)
+  public static func verify(_ data: Data, expectedDigest: String) throws {
+    guard let expected = normalizedDigest(expectedDigest) else {
+      throw BootablesError.invalidDigest(expectedDigest)
+    }
+    guard digest(of: data) == expected else {
+      throw BootablesError.catalogDigestMismatch(expected)
     }
   }
 
@@ -365,7 +390,9 @@ public struct BootcImageReference: Codable, Sendable, Equatable, CustomStringCon
     var digestValue: String?
     if atParts.count == 2 {
       let candidate = String(atParts[1])
-      guard SHA256Digest(rawValue: candidate) != nil else { return nil }
+      guard candidate.hasPrefix("sha256:"), BootablesCatalog.isValidDigest(candidate) else {
+        return nil
+      }
       digestValue = candidate
     }
     guard let slash = locator.lastIndex(of: "/") else { return nil }
@@ -486,7 +513,7 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
       throw BootablesError.invalidImageReference(targetImageRef)
     }
     if let targetDigest {
-      guard SHA256Digest(rawValue: targetDigest) != nil else {
+      guard BootablesCatalog.isValidDigest(targetDigest) else {
         throw BootablesError.invalidDigest(targetImageRef)
       }
       if let embedded = parsedRef.digest, embedded != targetDigest {
@@ -569,7 +596,7 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
       throw BootablesError.failedCheck(entry.id)
     }
     guard let catalogDigest = entry.check?.digest,
-      SHA256Digest(rawValue: catalogDigest) != nil
+      BootablesCatalog.isValidDigest(catalogDigest)
     else {
       throw BootablesError.invalidDigest(entry.id)
     }
@@ -713,7 +740,7 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
   private static func embeddedDigest(in reference: String) throws -> String? {
     guard let at = reference.firstIndex(of: "@") else { return nil }
     let value = String(reference[reference.index(after: at)...])
-    guard SHA256Digest(rawValue: value) != nil else {
+    guard BootablesCatalog.isValidDigest(value) else {
       throw BootablesError.invalidDigest(reference)
     }
     return value

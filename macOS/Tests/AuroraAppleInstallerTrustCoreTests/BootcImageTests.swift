@@ -1,4 +1,5 @@
 #if os(macOS)
+  import AuroraBootc
   import AuroraFirmware
   import XCTest
 

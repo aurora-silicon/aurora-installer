@@ -1,4 +1,5 @@
 #if os(macOS)
+  import AuroraBootc
   import AuroraFirmware
   import XCTest
 
@@ -45,7 +46,7 @@
       do {
         _ = try await NativeInstallerCLI.run(arguments: ["bogus"])
         XCTFail("Expected UsageError")
-      } catch is NativeInstallerCLI.UsageError {
+      } catch is BootablesCLI.UsageError {
       }
     }
 
@@ -373,9 +374,9 @@
       line: UInt = #line
     ) async {
       do {
-        _ = try await NativeInstallerCLI.run(arguments: ["bootables"] + args)
+        _ = try await BootablesCLI.run(arguments: args)
         XCTFail("Expected UsageError for \(args)", file: file, line: line)
-      } catch is NativeInstallerCLI.UsageError {
+      } catch is BootablesCLI.UsageError {
       } catch {
         XCTFail("Unexpected error \(error) for \(args)", file: file, line: line)
       }
@@ -388,7 +389,7 @@
       line: UInt = #line
     ) async {
       do {
-        _ = try await NativeInstallerCLI.run(arguments: ["bootables"] + args)
+        _ = try await BootablesCLI.run(arguments: args)
         XCTFail("Expected \(expected) for \(args)", file: file, line: line)
       } catch let error as BootablesError {
         XCTAssertEqual(error, expected, file: file, line: line)
@@ -439,8 +440,8 @@
       let fixture = try bootablesFixture()
       defer { try? FileManager.default.removeItem(at: fixture) }
 
-      let appleSiliconData = try await NativeInstallerCLI.run(arguments: [
-        "bootables", "--catalog", fixture.path, "--arch", "arm64",
+      let appleSiliconData = try await BootablesCLI.run(arguments: [
+        "--catalog", fixture.path, "--arch", "arm64",
       ])
       let appleSilicon = try JSONDecoder().decode([BootablesEntry].self, from: appleSiliconData)
       let appleIDs = Set(appleSilicon.map(\.id))
@@ -451,8 +452,8 @@
       XCTAssertFalse(appleIDs.contains("hidden-arm"))
       XCTAssertFalse(appleIDs.contains("ohio"))
 
-      let allARMData = try await NativeInstallerCLI.run(arguments: [
-        "bootables", "--catalog", fixture.path, "--arch", "arm64", "--apple-silicon", "0",
+      let allARMData = try await BootablesCLI.run(arguments: [
+        "--catalog", fixture.path, "--arch", "arm64", "--apple-silicon", "0",
       ])
       let allARM = try JSONDecoder().decode([BootablesEntry].self, from: allARMData)
       let allIDs = Set(allARM.map(\.id))
@@ -460,9 +461,9 @@
       XCTAssertTrue(allIDs.contains("ublue-aurora"))
       XCTAssertFalse(allIDs.contains("hidden-arm"))
 
-      let digest = SHA256Digest(hashing: try Data(contentsOf: fixture))
-      let pinned = try await NativeInstallerCLI.run(arguments: [
-        "bootables", "--catalog", fixture.path, "--catalog-sha256", digest.hexadecimal,
+      let digest = BootablesCatalog.digest(of: try Data(contentsOf: fixture))
+      let pinned = try await BootablesCLI.run(arguments: [
+        "--catalog", fixture.path, "--catalog-sha256", String(digest.dropFirst("sha256:".count)),
         "--arch", "arm64",
       ])
       XCTAssertEqual(
@@ -479,8 +480,8 @@
         ])
       await assertBootablesUsageError(["--catalog-sha256", "not-a-digest", "--arch", "arm64"])
 
-      let entryData = try await NativeInstallerCLI.run(arguments: [
-        "bootables", "--catalog", fixture.path, "--id", "aurora-demo",
+      let entryData = try await BootablesCLI.run(arguments: [
+        "--catalog", fixture.path, "--id", "aurora-demo",
       ])
       let entry = try JSONDecoder().decode(BootablesEntry.self, from: entryData)
       XCTAssertEqual(entry.id, "aurora-demo")
@@ -491,8 +492,8 @@
       await assertBootablesError(
         .unpinnedReference("ghcr.io/tuna-os/bonito:gnome-asahi"),
         ["--oci-uri", "oci://ghcr.io/tuna-os/bonito:gnome-asahi", "--plan", "1"])
-      let uriData = try await NativeInstallerCLI.run(arguments: [
-        "bootables", "--oci-uri", "oci://ghcr.io/tuna-os/bonito:gnome-asahi", "--plan", "1",
+      let uriData = try await BootablesCLI.run(arguments: [
+        "--oci-uri", "oci://ghcr.io/tuna-os/bonito:gnome-asahi", "--plan", "1",
         "--allow-unpinned-oci", "1",
       ])
       let uriPlan = try JSONDecoder().decode(BootcInstallPlan.self, from: uriData)
@@ -508,8 +509,8 @@
       XCTAssertNil(uriPlan.cosignPublicKey)
 
       let digest = "sha256:" + String(repeating: "d", count: 64)
-      let pinnedData = try await NativeInstallerCLI.run(arguments: [
-        "bootables", "--oci-uri", "ghcr.io/tuna-os/aurora-demo@\(digest)", "--plan", "1",
+      let pinnedData = try await BootablesCLI.run(arguments: [
+        "--oci-uri", "ghcr.io/tuna-os/aurora-demo@\(digest)", "--plan", "1",
         "--support", "aurora", "--filesystem", "btrfs", "--backend", "ostree",
       ])
       let pinned = try JSONDecoder().decode(BootcInstallPlan.self, from: pinnedData)
@@ -595,8 +596,8 @@
       await assertBootablesUsageError(["--catalog", "http://bootables.org/v1/catalog.json"])
       await assertBootablesUsageError(["--catalog", "ftp://bootables.org/v1/catalog.json"])
 
-      let auroraData = try await NativeInstallerCLI.run(arguments: [
-        "bootables", "--catalog", fixture.path, "--id", "aurora-demo", "--plan", "1",
+      let auroraData = try await BootablesCLI.run(arguments: [
+        "--catalog", fixture.path, "--id", "aurora-demo", "--plan", "1",
         "--filesystem", "ext4",
       ])
       let auroraPlan = try JSONDecoder().decode(BootcInstallPlan.self, from: auroraData)
@@ -613,8 +614,8 @@
       XCTAssertNotNil(auroraPlan.cosignIdentityRegexp)
       XCTAssertNil(auroraPlan.cosignPublicKey)
 
-      let asahiData = try await NativeInstallerCLI.run(arguments: [
-        "bootables", "--catalog", fixture.path, "--id", "asahi-demo", "--plan", "1",
+      let asahiData = try await BootablesCLI.run(arguments: [
+        "--catalog", fixture.path, "--id", "asahi-demo", "--plan", "1",
       ])
       let asahiPlan = try JSONDecoder().decode(BootcInstallPlan.self, from: asahiData)
       XCTAssertEqual(asahiPlan.appleSiliconSupport, .asahi)
@@ -628,8 +629,8 @@
         "https://raw.githubusercontent.com/tuna-os/asahi-demo/0123456789abcdef0123456789abcdef01234567/cosign.pub"
       )
 
-      let overrideData = try await NativeInstallerCLI.run(arguments: [
-        "bootables", "--catalog", fixture.path, "--id", "aurora-demo", "--plan", "1",
+      let overrideData = try await BootablesCLI.run(arguments: [
+        "--catalog", fixture.path, "--id", "aurora-demo", "--plan", "1",
         "--filesystem", "btrfs", "--image-ref", "ghcr.io/tuna-os/aurora-demo:aurora@\(digestC)",
       ])
       let overridePlan = try JSONDecoder().decode(BootcInstallPlan.self, from: overrideData)
@@ -643,8 +644,8 @@
       XCTAssertNil(overridePlan.cosignPublicKey)
       XCTAssertTrue(overridePlan.experimental)
 
-      let pinnedData = try await NativeInstallerCLI.run(arguments: [
-        "bootables", "--catalog", fixture.path, "--id", "aurora-demo", "--plan", "1",
+      let pinnedData = try await BootablesCLI.run(arguments: [
+        "--catalog", fixture.path, "--id", "aurora-demo", "--plan", "1",
         "--image-ref", "ghcr.io/tuna-os/aurora-demo:aurora-silicon@\(digestC)",
       ])
       let pinnedPlan = try JSONDecoder().decode(BootcInstallPlan.self, from: pinnedData)
@@ -653,8 +654,8 @@
       XCTAssertNil(pinnedPlan.cosignIssuer)
       XCTAssertTrue(pinnedPlan.experimental)
 
-      let sameDigestData = try await NativeInstallerCLI.run(arguments: [
-        "bootables", "--catalog", fixture.path, "--id", "aurora-demo", "--plan", "1",
+      let sameDigestData = try await BootablesCLI.run(arguments: [
+        "--catalog", fixture.path, "--id", "aurora-demo", "--plan", "1",
         "--image-ref", "ghcr.io/tuna-os/aurora-demo:aurora-silicon@\(digestA)",
       ])
       let sameDigestPlan = try JSONDecoder().decode(BootcInstallPlan.self, from: sameDigestData)

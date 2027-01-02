@@ -123,6 +123,11 @@ let package = Package(
       plugins: ["AuroraInstallerIdentityPlugin"]
     ),
     .target(
+      name: "AuroraBootc",
+      dependencies: ["AuroraAppleInstallerTrustCore"],
+      path: "Sources/AuroraBootc"
+    ),
+    .target(
       name: "AuroraInstallerUXCore",
       dependencies: ["AuroraAppleInstallerTrustCore", "RecoveryAccountCore"],
       path: "Sources/AuroraInstallerUXCore",
@@ -146,13 +151,14 @@ let package = Package(
     ),
     .executableTarget(
       name: "AuroraInstallerCLI",
-      dependencies: ["AuroraAppleInstallerTrustCore"],
+      dependencies: ["AuroraAppleInstallerTrustCore", "AuroraBootc"],
       path: "Sources/AuroraInstallerCLI"
     ),
     .testTarget(
       name: "AuroraAppleInstallerTrustCoreTests",
       dependencies: [
-        "AuroraAppleInstallerTrustCore", "RecoveryAccountCore", "NativeFirmwareFixtureSupport",
+        "AuroraAppleInstallerTrustCore", "AuroraBootc", "RecoveryAccountCore",
+        "NativeFirmwareFixtureSupport",
       ],
       path: "Tests/AuroraAppleInstallerTrustCoreTests",
       resources: [.copy("Fixtures")],
