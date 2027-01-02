@@ -129,6 +129,22 @@
       XCTAssertEqual(bootFile.opened, 1)
       XCTAssertEqual(rootFile.opened, 1)
 
+      // macOS used more space before Try again: the rebuilt header differs
+      // from the saved one only in its free-space advice.
+      let later = NativePreservedInstallAdmission.Prepared(
+        target: target, diskSnapshot: baseline,
+        transcript: try NativePreservedInstallJournalTests.refreshedSpaceAdvice(transcript),
+        archive: archive, boot: bootMember, root: rootMember, esp: espPlan, espVolumeID: nil,
+        stage1: prepared.stage1)
+      XCTAssertNotEqual(later.transcript, prepared.transcript)
+      let resumed = try await NativePreservedPayloadImagesExecution(
+        package: package, approved: approved, prepared: later, platform: platform
+      ).prepare(journal: journal, authorization: authorization, bootstrap: bootstrap)
+      XCTAssertEqual(resumed.boot, first.boot)
+      XCTAssertEqual(resumed.root, first.root)
+      XCTAssertEqual(bootFile.opened, 1)
+      XCTAssertEqual(rootFile.opened, 1)
+
       let espRoot = root.appendingPathComponent("esp")
       try FileManager.default.createDirectory(
         at: espRoot, withIntermediateDirectories: false,
@@ -178,6 +194,15 @@
         authorization: authorization, bootstrap: bootstrap,
         installConf: configuration)
       XCTAssertEqual(espRecovered.digest, espFirst.digest)
+      let espResumed = try await NativePreservedESPExecution(
+        package: package, approved: approved, prepared: later, disks: platform.disks,
+        verifyMount: { _, _, _ in }, admitFilesystem: { _ in }
+      ).prepare(
+        journal: journal, espRoot: espRoot, boot: first.boot, root: first.root,
+        installedStage1: later.stage1,
+        authorization: authorization, bootstrap: bootstrap,
+        installConf: configuration)
+      XCTAssertEqual(espResumed.digest, espFirst.digest)
       let selected = root.appendingPathComponent("startup-selected")
       var completion = NativePreservedInstallCompletion(
         package: package, approved: approved, prepared: prepared,

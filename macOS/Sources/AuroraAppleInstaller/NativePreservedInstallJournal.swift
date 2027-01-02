@@ -88,6 +88,21 @@
     let state: NativePreservedInstallState
     let receipt: NativePreservedInstallReceipt?
 
+    /// Whether a header rebuilt from the live disk continues this journal: the
+    /// same plan, layout and retained target. Its free-space advice may differ,
+    /// because macOS's used space changes between two attempts.
+    func continues(_ header: Data) -> Bool {
+      guard let records = try? EngineTranscriptDecoder().decode(header), records.count == 3,
+        let rebuilt = try? AppleInstallerTrustCore().validateEngineTranscript(header)
+      else { return false }
+      return rebuilt.plan == plan
+        && rebuilt.inventory?.layoutDigest == plan.layoutDigest
+        && rebuilt.inventory?.candidates.contains(where: {
+          $0.kind == "reinstall" && $0.sourceIdentifier == plan.sourceIdentifier
+            && $0.identityDigest == targetIdentity
+        }) == true
+    }
+
     static func decode(
       _ bytes: Data, package: ImportedEngineHandoffPackage,
       evidence: (String) throws -> Data
@@ -168,22 +183,12 @@
     ) throws {
       self.package = package
       file = try NativeInstallJournalFile(url: url, package: package, owner: owner)
-      let existing = try file.readJournal()
-      if existing.count <= transcript.count {
+      if transcript.starts(with: try file.readJournal()) {
         try file.initialize(transcript)
       } else {
-        // Free-space advice can change after the first write. Resume only when
-        // the reconstructed plan, layout and retained target still match.
-        let saved = try snapshot()
-        let records = try EngineTranscriptDecoder().decode(transcript)
-        let refreshed = try AppleInstallerTrustCore().validateEngineTranscript(transcript)
-        guard records.count == 3, refreshed.plan == saved.plan,
-          refreshed.inventory?.layoutDigest == saved.plan.layoutDigest,
-          refreshed.inventory?.candidates.contains(where: {
-            $0.kind == "reinstall" && $0.sourceIdentifier == saved.plan.sourceIdentifier
-              && $0.identityDigest == saved.targetIdentity
-          }) == true
-        else { throw NativeRecoveryJournalError.changed }
+        guard try snapshot().continues(transcript) else {
+          throw NativeRecoveryJournalError.changed
+        }
       }
       _ = try snapshot()
     }

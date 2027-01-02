@@ -396,6 +396,27 @@
       XCTAssertEqual(fixture.device.writable, 3)
     }
 
+    func testRetryAfterMacOSUsedMoreSpaceStillWritesTheSerial() async throws {
+      let original = Self.image(serial: 0x4F4D_5801)
+      let fixture = try await makeFixture(image: original, volumeID: 0x4866_D833)
+      try fixture.journal.begin()
+      let first = fixture.prepared
+      let later = NativePreservedInstallAdmission.Prepared(
+        target: first.target, diskSnapshot: first.diskSnapshot,
+        transcript: try NativePreservedInstallJournalTests.refreshedSpaceAdvice(first.transcript),
+        archive: first.archive, boot: first.boot, root: first.root, esp: first.esp,
+        espVolumeID: first.espVolumeID, stage1: first.stage1)
+      let retry = NativePreservedESPVolumeIDExecution(
+        package: fixture.execution.package, approved: fixture.execution.approved,
+        prepared: later, disks: fixture.execution.disks, device: fixture.execution.device)
+      try retry.admit(journal: fixture.journal)
+      try retry.prepare(
+        journal: fixture.journal, authorization: fixture.authorization,
+        bootstrap: fixture.bootstrap)
+      XCTAssertEqual(
+        fixture.device.bytes, Self.setting(0x4866_D833, sectors: [0, 6], in: original))
+    }
+
     func testPayloadWithoutVolumeIDLeavesTheESPAlone() async throws {
       let original = Data(repeating: 0xCC, count: Self.espBytes)
       let fixture = try await makeFixture(image: original, volumeID: nil)

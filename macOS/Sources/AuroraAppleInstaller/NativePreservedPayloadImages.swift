@@ -26,7 +26,7 @@
           $0.kind == "reinstall" && $0.sourceIdentifier == target.stub.identifier
             && $0.identityDigest == target.identityDigest
         }) == true,
-        saved.transcript.starts(with: prepared.transcript),
+        saved.continues(prepared.transcript),
         saved.state == .ready || saved.state == .started,
         baseline.disk == approved.storeIdentifier, target.disk == baseline.disk,
         approved.offsetBytes == target.stub.offset,
