@@ -45,9 +45,9 @@ build directly as an Aurora flavour (see
      - `updateBootBinOnBoot: true`
      - Apple Silicon filesystem enforcement (`ext4` or `btrfs` in the plan;
        image creation currently implements `ext4` and rejects `btrfs`).
-     - Structurally validated cosign metadata (keyless issuer and identity
-       regexp, or a pinned public-key URL) copied from the catalog entry. This
-       metadata is **not** a signature verification result; see Security notes.
+     - Validated cosign metadata (keyless issuer and identity regexp, or a
+       pinned public-key URL) copied from the catalog entry. Preparation uses
+       this policy to verify the image's real cosign signature; see Security notes.
    - With `--image-ref`, a pinned `@sha256:...` is required, `targetDigest` is
      taken only from that reference (never inherited from another tag's catalog
      digest), the override must stay on the catalog entry's repository, and a
@@ -71,15 +71,14 @@ build directly as an Aurora flavour (see
    AuroraInstallerCLI bootables --catalog catalog.json --id aurora-demo --plan 1 \
      --filesystem ext4
 
-   # Plan and prepare raw root/boot/ESP images and a bootable GPT disk image
+   # Plan and prepare raw root/boot/ESP images and a bootable GPT disk image;
+   # the plan's cosign policy is verified automatically.
    AuroraInstallerCLI bootables --catalog catalog.json --id bonito-gnome --plan 1 \
-     --allow-unverified-image 1 --prepare /path/to/output \
-     --disk-image /path/to/output/disk.img
+     --prepare /path/to/output --disk-image /path/to/output/disk.img
 
    # Also package a native Aurora installer payload (metadata + stored ZIP)
    AuroraInstallerCLI bootables --catalog catalog.json --id aurora-demo --plan 1 \
-     --allow-unverified-image 1 --prepare /path/to/output \
-     --stage1-qualification qualification.json \
+     --prepare /path/to/output --stage1-qualification qualification.json \
      --native-payload /path/to/output/native
 
    # Plan and prepare images for a custom pinned OCI image
@@ -105,15 +104,16 @@ build directly as an Aurora flavour (see
      against `--catalog-sha256` when supplied and must be regular non-symlink
      files within the 8 MiB limit.
    - `--prepare DIR` is required before `--disk-image` or `--native-payload`;
-     there is no implicit sibling-directory default. `--prepare`, `--disk-image`
-     and `--native-payload` additionally require `--allow-unverified-image 1`
-     because image cosign signature verification is not implemented yet; the
-     opt-in acknowledges that only the pinned catalog bytes and OCI manifest /
-     layer digests are enforced. The supporting library entrypoints
-     (`BootcOCIClient.fetchRootfs`, `BootcImageBuilder.prepare` and
-     `BootcNativePayloadBuilder.build`) also fail closed by default unless the
-     caller passes `allowUnverifiedImage: true`; the CLI only passes it after
-     checking the flag.
+     there is no implicit sibling-directory default. When the plan carries
+     cosign metadata (keyless issuer + identity regexp, or a pinned public key
+     URL), preparation always verifies the image's cosign signature before
+     downloading layers; no opt-in flag is needed or accepted as a bypass.
+     Plans without a cosign policy (custom OCI URIs or digest overrides that
+     dropped catalog trust) require `--allow-unverified-image 1`. The supporting
+     library entrypoints (`BootcOCIClient.fetchRootfs`,
+     `BootcImageBuilder.prepare` and `BootcNativePayloadBuilder.build`) fail
+     closed by default unless the caller passes a cosign policy or explicit
+     `allowUnverifiedImage: true`.
    - `--selinux enforcing` is the default and fails if the rootfs has no
      `security.selinux` xattrs. Pass `--selinux disabled` to explicitly add
      `selinux=0` for unlabeled images; this is never done silently.
@@ -209,10 +209,25 @@ rejects it until a btrfs writer is added.
   (`raw.githubusercontent.com/<source-owner>/<source-repo>/<40-hex-commit>/cosign.pub`),
   plus the pinned `targetDigest`. Plan decoding revalidates all invariants,
   including that `sourceRepository` is present for any cosign metadata.
-- **Cosign signature verification is not implemented.** The metadata above is
-  validated structurally but is not treated as proof of publisher authenticity.
-  Image preparation requires the explicit `--allow-unverified-image 1` opt-in
-  and enforces only the pinned catalog bytes and OCI digest integrity.
+- **Real cosign verification** (`SigstoreCosign.swift`, `SigstoreDER.swift`):
+  - Discovers modern Sigstore bundle v0.3 OCI referrer artifacts via the
+    referrers API or the `sha256-<digest>` fallback tag, and classic
+    `sha256-<digest>.sig` simple-signing manifests.
+  - Verifies the DSSE PAE signature (or classic payload signature) against the
+    embedded pinned Sigstore TrustedRoot (`SigstoreTrustedRoot.swift`, source
+    SHA-256 `6494e21ea73fa7ee769f85f57d5a3e6a08725eae1e38c755fc3517c9e6bc0b66`):
+    leaf X.509 chain to the Fulcio roots, keyless SAN URI against the catalog
+    identity regexp and Fulcio OIDC issuer extension, or a pinned public key
+    fetched from its validated `raw.githubusercontent.com` URL.
+  - Verifies the in-toto/cosign subject digest, Rekor Signed Entry Timestamp,
+    Merkle inclusion proof and checkpoint signature; certificate validity is
+    checked at the Rekor integrated time. Classic simple-signing signatures
+    verify their Rekor hashedrekord bundle the same way.
+  - Plans with cosign metadata cannot bypass verification with
+    `--allow-unverified-image`; that opt-in is only for plans with no cosign
+    policy (custom OCI URIs or digest overrides that drop catalog trust).
+  - The embedded trust root is updated only by reviewed code changes; updating
+    it is required when Sigstore rotates roots/log keys.
 - Catalog entries remain an external trust input. Automatic consumption by the
   shipping GUI still requires a maintainer-approved catalog signing/pinning
   policy (for example verifying the `publish.yml` cosign bundle) before being

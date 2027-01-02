@@ -44,7 +44,7 @@ public enum BootcOCIError: Error, CustomStringConvertible, Equatable, Sendable {
     case .hostNotPublic(let host): return "OCI host resolves to a non-public address: \(host)"
     case .verificationUnavailable:
       return
-        "image signature verification is not implemented; pass allowUnverifiedImage: true after explicit opt-in"
+        "image has no cosign signature policy to verify; pass allowUnverifiedImage: true only after explicit opt-in"
     case .registryNotAllowed(let host): return "OCI registry is not allowed: \(host)"
     }
   }
@@ -60,6 +60,7 @@ private struct OCIManifestDocument: Codable {
     let mediaType: String?
     let digest: String
     let size: UInt64?
+    let annotations: [String: String]?
   }
   struct Platform: Codable {
     let architecture: String?
@@ -70,11 +71,15 @@ private struct OCIManifestDocument: Codable {
     let digest: String
     let size: UInt64?
     let platform: Platform?
+    let artifactType: String?
+    let annotations: [String: String]?
   }
   let mediaType: String?
+  let artifactType: String?
   let config: Config?
   let layers: [Layer]?
   let manifests: [Descriptor]?
+  let subject: Descriptor?
 }
 
 private struct OCIAuthChallenge {
@@ -406,10 +411,13 @@ public final class BootcOCIClient: @unchecked Sendable {
   public func fetchRootfs(
     reference: String,
     expectedDigest: String? = nil,
+    cosignPolicy: SigstoreCosignPolicy? = nil,
     workingDirectory: URL,
     log: @escaping @Sendable (String) -> Void = { _ in }
   ) async throws -> BootcExtractedRootfs {
-    guard allowUnverifiedImage else { throw BootcOCIError.verificationUnavailable }
+    if cosignPolicy == nil && !allowUnverifiedImage {
+      throw BootcOCIError.verificationUnavailable
+    }
     guard let parsed = BootcImageReference(reference) else {
       throw BootcOCIError.invalidReference(reference)
     }
@@ -438,11 +446,18 @@ public final class BootcOCIClient: @unchecked Sendable {
         "application/vnd.oci.image.manifest.v1+json",
         "application/vnd.docker.distribution.manifest.v2+json",
       ], maxBytes: maximumManifestBytes)
+    let manifestDigest = "sha256:" + sha256Hex(manifestData)
     let resolvedPin = parsed.digest ?? expectedDigest
     if let resolvedPin {
-      guard "sha256:" + sha256Hex(manifestData) == resolvedPin else {
+      guard manifestDigest == resolvedPin else {
         throw BootcOCIError.digestMismatch("manifest \(parsed.canonical)")
       }
+    }
+    if let cosignPolicy {
+      log("verifying cosign signature for \(manifestDigest)")
+      try await verifyCosignSignature(
+        reference: parsed, digest: manifestDigest, policy: cosignPolicy, log: log)
+      log("cosign signature verified")
     }
     let manifest = try JSONDecoder().decode(OCIManifestDocument.self, from: manifestData)
     let resolved: OCIManifestDocument
@@ -627,6 +642,183 @@ public final class BootcOCIClient: @unchecked Sendable {
 
   static func fileSHA256(_ url: URL) throws -> String {
     "sha256:" + (try sha256Hex(file: url))
+  }
+
+  func verifyCosignSignature(
+    reference: BootcImageReference,
+    digest: String,
+    policy: SigstoreCosignPolicy,
+    log: @escaping @Sendable (String) -> Void
+  ) async throws {
+    let hex = digest.hasPrefix("sha256:") ? String(digest.dropFirst(7)) : digest
+    guard hex.count == 64, hex.allSatisfy({ ($0 >= "a" && $0 <= "f") || ($0 >= "0" && $0 <= "9") })
+    else {
+      throw SigstoreVerificationError.invalidBundle("invalid target digest")
+    }
+    var publicKeyPEM: Data?
+    if case .publicKey(let urlString) = policy.kind {
+      publicKeyPEM = try await fetchCosignPublicKey(urlString)
+    }
+    var attempted = false
+    var lastError: Error?
+    let descriptors = await discoverBundleReferrers(reference: reference, digest: digest)
+    for descriptor in descriptors {
+      do {
+        guard isValidSHA256Digest(descriptor.digest) else {
+          throw SigstoreVerificationError.invalidBundle("invalid bundle manifest digest")
+        }
+        let manifestURL = try registryURL(reference, path: "manifests/\(descriptor.digest)")
+        let (manifestData, _) = try await getManifest(
+          url: manifestURL, repo: reference.repository,
+          accepted: [
+            "application/vnd.oci.image.manifest.v1+json",
+            "application/vnd.oci.artifact.manifest.v1+json",
+          ], maxBytes: maximumManifestBytes)
+        if verifyDigests,
+          "sha256:" + sha256Hex(manifestData) != descriptor.digest
+        {
+          throw SigstoreVerificationError.invalidBundle("bundle manifest digest mismatch")
+        }
+        let document = try JSONDecoder().decode(OCIManifestDocument.self, from: manifestData)
+        guard document.subject?.digest == digest else {
+          throw SigstoreVerificationError.invalidBundle(
+            "bundle manifest subject does not match image digest")
+        }
+        for layer in document.layers ?? [] {
+          let isBundleLayer =
+            layer.mediaType?.hasPrefix("application/vnd.dev.sigstore.bundle.") == true
+            || layer.annotations?["org.opencontainers.image.title"]?.hasSuffix(".sigstore.json")
+              == true
+          guard isBundleLayer, isValidSHA256Digest(layer.digest) else { continue }
+          let blobURL = try registryURL(reference, path: "blobs/\(layer.digest)")
+          let (blob, _) = try await getData(
+            url: blobURL, repo: reference.repository, maxBytes: 4 << 20)
+          if verifyDigests, "sha256:" + sha256Hex(blob) != layer.digest {
+            throw SigstoreVerificationError.invalidBundle("bundle blob digest mismatch")
+          }
+          attempted = true
+          do {
+            try SigstoreCosignVerifier.verifyBundle(
+              data: blob, targetDigest: digest, policy: policy, publicKeyPEM: publicKeyPEM)
+            log("verified Sigstore bundle \(layer.digest.prefix(19))")
+            return
+          } catch {
+            lastError = error
+          }
+        }
+      } catch {
+        lastError = error
+      }
+    }
+    // Classic cosign simple-signing tag: sha256-<hex>.sig
+    do {
+      let signatureURL = try registryURL(reference, path: "manifests/sha256-\(hex).sig")
+      let (manifestData, _) = try await getManifest(
+        url: signatureURL, repo: reference.repository,
+        accepted: [
+          "application/vnd.oci.image.manifest.v1+json",
+          "application/vnd.docker.distribution.manifest.v2+json",
+        ], maxBytes: maximumManifestBytes)
+      let document = try JSONDecoder().decode(OCIManifestDocument.self, from: manifestData)
+      for layer in document.layers ?? [] {
+        guard layer.mediaType == "application/vnd.dev.cosign.simplesigning.v1+json",
+          let annotations = layer.annotations,
+          let signature = annotations["dev.cosignproject.cosign/signature"],
+          isValidSHA256Digest(layer.digest)
+        else { continue }
+        let blobURL = try registryURL(reference, path: "blobs/\(layer.digest)")
+        let (payload, _) = try await getData(
+          url: blobURL, repo: reference.repository, maxBytes: 4 << 20)
+        if verifyDigests, "sha256:" + sha256Hex(payload) != layer.digest {
+          throw SigstoreVerificationError.invalidBundle("simple-signing payload digest mismatch")
+        }
+        let certificatePEM = annotations["dev.sigstore.cosign/certificate"].map {
+          Data($0.utf8)
+        }
+        let legacyBundle = annotations["dev.sigstore.cosign/bundle"]
+        attempted = true
+        do {
+          try SigstoreCosignVerifier.verifyLegacySimpleSigning(
+            payload: payload, signatureBase64: signature, certificatePEM: certificatePEM,
+            legacyBundleAnnotation: legacyBundle, targetDigest: digest, policy: policy,
+            publicKeyPEM: publicKeyPEM)
+          log("verified classic cosign signature for \(digest.prefix(19))")
+          return
+        } catch {
+          lastError = error
+        }
+      }
+    } catch let error as BootcOCIError {
+      if case .registryHTTP(404, _) = error {
+        // No classic signature tag; only fail if no bundle candidate was attempted.
+      } else if !attempted {
+        lastError = error
+      }
+    } catch {
+      if !attempted { lastError = error }
+    }
+    if let lastError, attempted { throw lastError }
+    throw SigstoreVerificationError.noSignatureFound
+  }
+
+  private func discoverBundleReferrers(
+    reference: BootcImageReference, digest: String
+  ) async -> [OCIManifestDocument.Descriptor] {
+    let filter: (OCIManifestDocument.Descriptor) -> Bool = { descriptor in
+      descriptor.artifactType?.hasPrefix("application/vnd.dev.sigstore.bundle.") == true
+    }
+    // Prefer the OCI 1.1 referrers API.
+    do {
+      let url = try registryURL(reference, path: "referrers/\(digest)")
+      let (data, _) = try await requestData(
+        url: url, repo: reference.repository,
+        accepted: ["application/vnd.oci.image.index.v1+json"], maxBytes: maximumManifestBytes,
+        timeout: 30)
+      let document = try JSONDecoder().decode(OCIManifestDocument.self, from: data)
+      let matches = (document.manifests ?? []).filter(filter)
+      if !matches.isEmpty { return matches }
+    } catch {
+      // Registries without the referrers API use the fallback tag below.
+    }
+    // OCI 1.1 referrers fallback tag: sha256-<hex> (no suffix).
+    let hex = digest.hasPrefix("sha256:") ? String(digest.dropFirst(7)) : digest
+    do {
+      let url = try registryURL(reference, path: "manifests/sha256-\(hex)")
+      let (data, _) = try await getManifest(
+        url: url, repo: reference.repository,
+        accepted: [
+          "application/vnd.oci.image.index.v1+json",
+          "application/vnd.oci.image.manifest.v1+json",
+        ], maxBytes: maximumManifestBytes)
+      let document = try JSONDecoder().decode(OCIManifestDocument.self, from: data)
+      return (document.manifests ?? []).filter(filter)
+    } catch {
+      return []
+    }
+  }
+
+  private func fetchCosignPublicKey(_ urlString: String) async throws -> Data {
+    guard let url = URL(string: urlString), url.scheme == "https",
+      let host = url.host?.lowercased(), host == "raw.githubusercontent.com",
+      url.port == nil, url.user == nil, url.password == nil, url.query == nil,
+      url.fragment == nil, url.path.hasPrefix("/")
+    else {
+      throw SigstoreVerificationError.publicKeyFetch("invalid pinned public key URL")
+    }
+    do {
+      try validatePublicHost(host)
+    } catch {
+      throw SigstoreVerificationError.publicKeyFetch("public key host is not public")
+    }
+    var request = URLRequest(url: url)
+    request.timeoutInterval = 30
+    let (data, response) = try await sendBounded(
+      request, maxBytes: 64 << 10, originalHost: host, allowedHosts: [host])
+    guard response.statusCode == 200 else {
+      throw SigstoreVerificationError.publicKeyFetch(
+        "HTTP \(response.statusCode) fetching public key")
+    }
+    return data
   }
 
   private func registryURL(_ reference: BootcImageReference, path: String) throws -> URL {

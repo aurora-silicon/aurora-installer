@@ -586,7 +586,7 @@
       ])
       await assertBootablesUsageError([
         "--oci-uri", "ghcr.io/tuna-os/bonito@sha256:\(String(repeating: "a", count: 64))",
-        "--plan", "1", "--prepare", "/tmp/out",
+        "--plan", "1", "--support", "asahi", "--prepare", "/tmp/out",
       ])
       await assertBootablesUsageError([
         "--oci-uri", "ghcr.io/tuna-os/bonito@sha256:\(String(repeating: "a", count: 64))",

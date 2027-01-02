@@ -153,7 +153,7 @@ public enum BootcNativePayloadError: Error, CustomStringConvertible, Equatable, 
       return "invalid Stage 1 qualification: \(reason)"
     case .unverifiedImageNotAllowed:
       return
-        "image signature verification is not implemented; pass allowUnverifiedImage: true after explicit opt-in"
+        "image verification was not confirmed; pass allowUnverifiedImage: true only after verifying the image digest/signature"
     case .tooLarge(let what): return "native payload input is too large: \(what)"
     case .writeFailed(let reason): return "native payload write failed: \(reason)"
     }

@@ -126,9 +126,9 @@
     public static let usageText = """
       usage: AuroraInstallerCLI bootables [options]
 
-      Remote catalogs require --catalog-sha256 HEX. Image preparation
-      (--prepare/--disk-image/--native-payload) requires --allow-unverified-image 1
-      because cosign image signature verification is not implemented.
+      Remote catalogs require --catalog-sha256 HEX. Image preparation verifies
+      the plan's cosign keyless or pinned-public-key signature before pulling
+      layers; only plans without a cosign policy require --allow-unverified-image 1.
       --native-payload also requires --stage1-qualification FILE bound to the
       exact Stage 1 binary digests. --selinux defaults to enforcing; pass
       --selinux disabled explicitly for unlabeled images.
@@ -200,11 +200,6 @@
       if nativePayloadPath == nil && qualificationPath != nil {
         throw UsageError("--stage1-qualification requires --native-payload")
       }
-      if prepareDir != nil && !allowUnverifiedImage {
-        throw UsageError(
-          "--prepare/--disk-image/--native-payload require --allow-unverified-image 1: image cosign signature verification is not implemented, only pinned catalog + OCI digest integrity"
-        )
-      }
       let selectedSupport: AppleSiliconSupport?
       if let supportValue = try nonEmptyOption(options, "support") {
         switch supportValue.lowercased() {
@@ -264,6 +259,8 @@
           backend: options["backend"] ?? "composefs",
           appleSiliconSupport: selectedSupport,
           allowUnpinnedOCI: allowUnpinned)
+        try requirePreparationPolicy(
+          plan: plan, allowUnverifiedImage: allowUnverifiedImage, prepareDir: prepareDir)
         if let prepareDir {
           try await prepareBootcImages(
             plan: plan, directory: URL(fileURLWithPath: prepareDir),
@@ -312,6 +309,8 @@
           let fs = options["filesystem"] ?? "ext4"
           let plan = try BootcInstallPlan.from(
             entry: entry, rootFilesystem: fs, imageRefOverride: imageRef)
+          try requirePreparationPolicy(
+            plan: plan, allowUnverifiedImage: allowUnverifiedImage, prepareDir: prepareDir)
           if let prepareDir {
             try await prepareBootcImages(
               plan: plan, directory: URL(fileURLWithPath: prepareDir),
@@ -337,6 +336,18 @@
       return outputData
     }
 
+    static func requirePreparationPolicy(
+      plan: BootcInstallPlan, allowUnverifiedImage: Bool, prepareDir: String?
+    ) throws {
+      guard prepareDir != nil else { return }
+      if SigstoreCosignPolicy.from(plan: plan) != nil { return }
+      guard allowUnverifiedImage else {
+        throw UsageError(
+          "--prepare/--disk-image/--native-payload require --allow-unverified-image 1 because this plan has no cosign signature policy to verify"
+        )
+      }
+    }
+
     static func prepareBootcImages(
       plan: BootcInstallPlan, directory: URL, diskImageURL: URL? = nil,
       nativePayloadURL: URL? = nil, qualificationURL: URL? = nil,
@@ -352,12 +363,14 @@
       let allowedRegistries: Set<String>? = BootcImageReference(plan.targetImageRef).map {
         [$0.registry]
       }
+      let cosignPolicy = SigstoreCosignPolicy.from(plan: plan)
       let client = BootcOCIClient(
-        verifyDigests: true, allowUnverifiedImage: true,
+        verifyDigests: true, allowUnverifiedImage: cosignPolicy == nil,
         allowedRegistries: allowedRegistries)
       let rootfs = try await client.fetchRootfs(
         reference: fetchReference,
         expectedDigest: plan.targetDigest,
+        cosignPolicy: cosignPolicy,
         workingDirectory: directory)
       defer { rootfs.cleanup() }
       let builder = BootcImageBuilder()

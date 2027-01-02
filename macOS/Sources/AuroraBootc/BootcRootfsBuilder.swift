@@ -42,7 +42,7 @@ public enum BootcImageBuildError: Error, CustomStringConvertible, Equatable, Sen
     case .invalidImage(let reason): return "invalid bootc image: \(reason)"
     case .unverifiedImageNotAllowed:
       return
-        "image signature verification is not implemented; pass allowUnverifiedImage: true after explicit opt-in"
+        "image verification was not confirmed; pass allowUnverifiedImage: true only after verifying the image digest/signature"
     case .failed(let reason): return "bootc image preparation failed: \(reason)"
     }
   }
