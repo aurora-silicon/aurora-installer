@@ -15,15 +15,17 @@ enum InstallerPayloadPrefetch {
     #if DEBUG && AURORA_KEEP_IMAGES
       let cache = RetainedImageCache()
       let stager = VerifiedArtifactStager(verifiedLocalSource: { cache.source(for: $0) })
-      return PayloadPrefetchOrchestrator(stager: stager, didStage: { staged in
-        do {
-          try cache.retainVerifiedImage(staged)
-        } catch is CancellationError {
-          throw CancellationError()
-        } catch {
-          InstallerLog.progress("Could not retain verified image: " + error.localizedDescription)
-        }
-      })
+      return PayloadPrefetchOrchestrator(
+        stager: stager,
+        didStage: { staged in
+          do {
+            try cache.retainVerifiedImage(staged)
+          } catch is CancellationError {
+            throw CancellationError()
+          } catch {
+            InstallerLog.progress("Could not retain verified image: " + error.localizedDescription)
+          }
+        })
     #else
       return PayloadPrefetchOrchestrator()
     #endif
@@ -40,8 +42,9 @@ enum InstallerPayloadPrefetch {
       self.directory =
         geteuid() == 0 || offline
         ? nil
-        : directory ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
-          "Library/Caches/AuroraInstaller-RetainedImages", isDirectory: true)
+        : directory
+          ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+            "Library/Caches/AuroraInstaller-RetainedImages", isDirectory: true)
     }
 
     func source(for artifact: PinnedInstallerArtifact) -> URL? {
