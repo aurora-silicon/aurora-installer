@@ -126,7 +126,9 @@
       var authorized = false
       let state = root.appendingPathComponent("Aurora/Recovery/State")
       let receipt = state.appendingPathComponent("installation.json")
-      func discover(_ binding: String? = nil) throws -> CompletedRecoveryInstallation? {
+      func discover(
+        _ binding: String? = nil, preferring: (String) -> Bool = { _ in false }
+      ) throws -> CompletedRecoveryInstallation? {
         try RecoveryAccountHandoff.discover(
           in: root, binding: binding, owner: getuid(),
           read: { url, limit in
@@ -148,7 +150,7 @@
             RecoveryAccountHandoff.recoveryFinished(
               system: root, authorized: { authorized },
               read: { url, _ in try Data(contentsOf: url) })
-          })
+          }, preferring: preferring)
       }
 
       XCTAssertEqual(
@@ -188,6 +190,28 @@
       XCTAssertEqual(
         try discover(freshHex),
         CompletedRecoveryInstallation(binding: freshHex, target: target, espUUID: ids[1]))
+
+      // A second completed journal for the same target: the preferred
+      // binding is taken, else the lowest, never the directory's order.
+      try fm.removeItem(at: receipt)
+      let otherHex = String(repeating: "e", count: 64)
+      let other = journals.appendingPathComponent(otherHex + ".jsonl")
+      try fm.copyItem(at: fresh, to: other)
+      XCTAssertEqual(chmod(other.path, 0o600), 0)
+      for id in evidence.keys {
+        try fm.copyItem(
+          at: URL(fileURLWithPath: fresh.path + ".\(id).evidence"),
+          to: URL(fileURLWithPath: other.path + ".\(id).evidence"))
+      }
+      let preferences: [((String) -> Bool, String)] = [
+        ({ _ in false }, otherHex), ({ $0 == freshHex }, freshHex),
+        ({ $0 == otherHex }, otherHex), ({ _ in true }, otherHex),
+      ]
+      for (preferred, taken) in preferences {
+        XCTAssertEqual(
+          try discover(preferring: preferred),
+          CompletedRecoveryInstallation(binding: taken, target: target, espUUID: ids[1]))
+      }
     }
 
     func testRecoveryIsFinishedOnlyWithAnInstalledReceiptAndNoActiveLauncher() throws {
