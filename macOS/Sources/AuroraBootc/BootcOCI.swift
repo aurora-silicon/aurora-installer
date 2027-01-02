@@ -111,6 +111,24 @@ private let maximumConfigBytes = 16 << 20
 private let maximumTokenBytes = 1 << 20
 private let maximumLayerCompressedBytes: UInt64 = 32 << 30
 private let maximumLayerUncompressedBytes: UInt64 = 32 << 30
+private let maximumLayerCount = 256
+private let maximumTotalLayerBytes: UInt64 = 32 << 30
+
+final class ByteBudget: @unchecked Sendable {
+  private let lock = NSLock()
+  private var remaining: UInt64
+
+  init(limit: UInt64) { remaining = limit }
+
+  func consume(_ count: UInt64) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    guard count <= remaining else {
+      throw BootcOCIError.invalidLayer("aggregate layer size exceeds limit")
+    }
+    remaining -= count
+  }
+}
 
 private func isValidSHA256Digest(_ value: String) -> Bool {
   BootablesCatalog.isValidDigest(value)
@@ -130,9 +148,11 @@ private func validateSecureURL(_ url: URL) throws -> URL {
 private final class RegistryRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable
 {
   private let originalHost: String?
+  private let allowedHosts: Set<String>?
 
-  init(originalHost: String? = nil) {
+  init(originalHost: String? = nil, allowedHosts: Set<String>? = nil) {
     self.originalHost = originalHost?.lowercased()
+    self.allowedHosts = allowedHosts.map { Set($0.map { $0.lowercased() }) }
   }
 
   func urlSession(
@@ -148,6 +168,10 @@ private final class RegistryRedirectDelegate: NSObject, URLSessionTaskDelegate, 
     }
     var redirected = request
     let newHost = url.host?.lowercased() ?? ""
+    if let allowedHosts, !allowedHosts.contains(newHost) {
+      completionHandler(nil)
+      return
+    }
     if let originalHost, newHost != originalHost {
       redirected.setValue(nil, forHTTPHeaderField: "Authorization")
     }
@@ -369,10 +393,14 @@ public final class BootcOCIClient: @unchecked Sendable {
     let realm = realmHost.lowercased()
     let registry = registryHost.lowercased()
     if realm == registry { return true }
-    let labels = registry.split(separator: ".").map(String.init)
-    guard labels.count >= 2 else { return false }
-    let base = labels.suffix(2).joined(separator: ".")
-    return realm == base || realm.hasSuffix("." + base)
+    // Exact cross-host allowlist. Do not derive "last two labels": that would
+    // trust sibling tenants on public suffixes like co.uk/amazonaws.com/pkg.dev.
+    switch registry {
+    case "registry-1.docker.io", "docker.io", "index.docker.io":
+      return realm == "auth.docker.io"
+    default:
+      return false
+    }
   }
 
   public func fetchRootfs(
@@ -446,13 +474,25 @@ public final class BootcOCIClient: @unchecked Sendable {
       resolved = manifest
     }
     guard let layers = resolved.layers, !layers.isEmpty else { throw BootcOCIError.invalidManifest }
+    guard layers.count <= maximumLayerCount else {
+      throw BootcOCIError.invalidLayer("image has too many layers (\(layers.count))")
+    }
+    var totalCompressed: UInt64 = 0
     for layer in layers {
       guard isValidSHA256Digest(layer.digest) else {
         throw BootcOCIError.invalidLayer("invalid digest \(layer.digest)")
       }
-      if let size = layer.size, size > maximumLayerCompressedBytes {
+      guard let size = layer.size else {
+        throw BootcOCIError.invalidLayer("layer \(layer.digest) is missing its size")
+      }
+      guard size <= maximumLayerCompressedBytes else {
         throw BootcOCIError.invalidLayer("layer \(layer.digest) is too large")
       }
+      let (sum, overflow) = totalCompressed.addingReportingOverflow(size)
+      guard !overflow, sum <= maximumTotalLayerBytes else {
+        throw BootcOCIError.invalidLayer("aggregate layer download exceeds limit")
+      }
+      totalCompressed = sum
     }
     if let config = resolved.config {
       guard isValidSHA256Digest(config.digest) else {
@@ -491,6 +531,7 @@ public final class BootcOCIClient: @unchecked Sendable {
     let root = Ext4Node(kind: .directory, permissions: 0o755, uid: 0, gid: 0, mtime: 0)
     do {
       let token = self.token(for: parsed.registry, repo: parsed.repository)
+      let outputBudget = ByteBudget(limit: maximumTotalLayerBytes)
       let maxConcurrent = 4
       var downloaded = [URL?](repeating: nil, count: layers.count)
       try await withThrowingTaskGroup(of: (Int, URL).self) { group in
@@ -522,18 +563,22 @@ public final class BootcOCIClient: @unchecked Sendable {
             let tarURL: URL
             if mediaType.contains("zstd") {
               tarURL = try Self.decompressZstd(
-                destination, to: tarDestination, maxBytes: maximumLayerUncompressedBytes)
+                destination, to: tarDestination, maxBytes: maximumLayerUncompressedBytes,
+                budget: outputBudget)
             } else if mediaType.contains("gzip") {
               tarURL = try Self.decompressGzip(
-                destination, to: tarDestination, maxBytes: maximumLayerUncompressedBytes)
+                destination, to: tarDestination, maxBytes: maximumLayerUncompressedBytes,
+                budget: outputBudget)
             } else {
               let magic = try Self.magicBytes(destination)
               if magic.starts(with: [0x28, 0xB5, 0x2F, 0xFD]) {
                 tarURL = try Self.decompressZstd(
-                  destination, to: tarDestination, maxBytes: maximumLayerUncompressedBytes)
+                  destination, to: tarDestination, maxBytes: maximumLayerUncompressedBytes,
+                  budget: outputBudget)
               } else if magic.starts(with: [0x1F, 0x8B]) {
                 tarURL = try Self.decompressGzip(
-                  destination, to: tarDestination, maxBytes: maximumLayerUncompressedBytes)
+                  destination, to: tarDestination, maxBytes: maximumLayerUncompressedBytes,
+                  budget: outputBudget)
               } else {
                 tarURL = destination
               }
@@ -545,6 +590,7 @@ public final class BootcOCIClient: @unchecked Sendable {
             guard size <= maximumLayerUncompressedBytes else {
               throw BootcOCIError.invalidLayer("decompressed layer exceeds limit")
             }
+            if tarURL == destination { try outputBudget.consume(size) }
             return (index, tarURL)
           }
         }
@@ -593,16 +639,46 @@ public final class BootcOCIClient: @unchecked Sendable {
 
   private func parseChallenge(_ text: String) -> OCIAuthChallenge {
     var values: [String: String] = [:]
-    for part in text.split(separator: ",") {
-      let pieces = part.split(separator: "=", maxSplits: 1).map(String.init)
-      if pieces.count == 2 {
-        var value = pieces[1].trimmingCharacters(in: .whitespaces)
-        if value.hasPrefix("\""), value.hasSuffix("\""), value.count >= 2 {
-          value.removeFirst()
-          value.removeLast()
-        }
-        values[pieces[0].trimmingCharacters(in: .whitespaces).lowercased()] = value
+    let chars = Array(text)
+    var index = 0
+    func skipWhitespace() {
+      while index < chars.count, chars[index] == " " || chars[index] == "\t" { index += 1 }
+    }
+    while index < chars.count {
+      while index < chars.count, chars[index] == "," || chars[index] == " " || chars[index] == "\t"
+      {
+        index += 1
       }
+      let keyStart = index
+      while index < chars.count, chars[index] != "=", chars[index] != "," { index += 1 }
+      let key = String(chars[keyStart..<index]).trimmingCharacters(in: .whitespaces).lowercased()
+      guard index < chars.count, chars[index] == "=" else {
+        if index < chars.count { index += 1 }
+        continue
+      }
+      index += 1
+      skipWhitespace()
+      var value = ""
+      if index < chars.count, chars[index] == "\"" {
+        index += 1
+        while index < chars.count, chars[index] != "\"" {
+          if chars[index] == "\\", index + 1 < chars.count {
+            index += 1
+            value.append(chars[index])
+          } else {
+            value.append(chars[index])
+          }
+          index += 1
+        }
+        if index < chars.count { index += 1 }
+        while index < chars.count, chars[index] != "," { index += 1 }
+      } else {
+        let valueStart = index
+        while index < chars.count, chars[index] != "," { index += 1 }
+        value = String(chars[valueStart..<index]).trimmingCharacters(in: .whitespaces)
+      }
+      if !key.isEmpty, value.count <= 4096 { values[key] = value }
+      if index < chars.count, chars[index] == "," { index += 1 }
     }
     return OCIAuthChallenge(
       realm: values["realm"] ?? "", service: values["service"], scope: values["scope"])
@@ -660,7 +736,8 @@ public final class BootcOCIClient: @unchecked Sendable {
     var tokenRequest = URLRequest(url: tokenURL)
     tokenRequest.timeoutInterval = 30
     let (data, http) = try await sendBounded(
-      tokenRequest, maxBytes: maximumTokenBytes, originalHost: validated.host)
+      tokenRequest, maxBytes: maximumTokenBytes, originalHost: validated.host,
+      allowedHosts: [realmHost])
     guard http.statusCode == 200 else {
       throw BootcOCIError.registryHTTP(http.statusCode, "token")
     }
@@ -674,10 +751,12 @@ public final class BootcOCIClient: @unchecked Sendable {
   }
 
   private func sendBounded(
-    _ request: URLRequest, maxBytes: Int, originalHost: String? = nil
+    _ request: URLRequest, maxBytes: Int, originalHost: String? = nil,
+    allowedHosts: Set<String>? = nil
   ) async throws -> (Data, HTTPURLResponse) {
     guard let url = request.url else { throw BootcOCIError.invalidURL("") }
-    let delegate = RegistryRedirectDelegate(originalHost: originalHost ?? url.host)
+    let delegate = RegistryRedirectDelegate(
+      originalHost: originalHost ?? url.host, allowedHosts: allowedHosts)
     let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
     guard let http = response as? HTTPURLResponse else {
       throw BootcOCIError.registryHTTP(0, url.absoluteString)
@@ -788,7 +867,9 @@ public final class BootcOCIClient: @unchecked Sendable {
     return Array((try handle.read(upToCount: 8)) ?? Data())
   }
 
-  static func decompressGzip(_ input: URL, to output: URL, maxBytes: UInt64) throws -> URL {
+  static func decompressGzip(
+    _ input: URL, to output: URL, maxBytes: UInt64, budget: ByteBudget? = nil
+  ) throws -> URL {
     try? FileManager.default.removeItem(at: output)
     let candidates = ["/usr/bin/gzip", "/bin/gzip"]
     guard let path = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
@@ -818,6 +899,7 @@ public final class BootcOCIClient: @unchecked Sendable {
           process.terminate()
           throw BootcOCIError.invalidLayer("decompressed layer exceeds limit")
         }
+        if let budget { try budget.consume(UInt64(chunk.count)) }
         try outputHandle.write(contentsOf: chunk)
       }
       try outputHandle.close()
@@ -834,7 +916,9 @@ public final class BootcOCIClient: @unchecked Sendable {
     }
   }
 
-  static func decompressZstd(_ input: URL, to output: URL, maxBytes: UInt64) throws -> URL {
+  static func decompressZstd(
+    _ input: URL, to output: URL, maxBytes: UInt64, budget: ByteBudget? = nil
+  ) throws -> URL {
     try? FileManager.default.removeItem(at: output)
     let outputFD = open(output.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
     guard outputFD >= 0 else {
@@ -848,7 +932,8 @@ public final class BootcOCIClient: @unchecked Sendable {
         try? inputHandle.close()
         try? outputHandle.close()
       }
-      try decoder.decodeStream(input: inputHandle, output: outputHandle, maxBytes: maxBytes)
+      try decoder.decodeStream(
+        input: inputHandle, output: outputHandle, maxBytes: maxBytes, budget: budget)
       return output
     } catch let error as BootcOCIError {
       try? outputHandle.close()
@@ -943,7 +1028,9 @@ private final class ZstdStreamDecoder {
 
   deinit { _ = freeFn(stream) }
 
-  func decodeStream(input: FileHandle, output: FileHandle, maxBytes: UInt64) throws {
+  func decodeStream(
+    input: FileHandle, output: FileHandle, maxBytes: UInt64, budget: ByteBudget? = nil
+  ) throws {
     let inBuffer = [UInt8](repeating: 0, count: 1 << 16)
     let outBuffer = [UInt8](repeating: 0, count: 1 << 17)
     var frameDone = false
@@ -982,6 +1069,7 @@ private final class ZstdStreamDecoder {
             guard totalWritten <= maxBytes else {
               throw BootcOCIError.invalidLayer("decompressed layer exceeds limit")
             }
+            if let budget { try budget.consume(UInt64(outputData.count)) }
             try output.write(contentsOf: outputData)
           }
           if result == 0 {
@@ -1025,7 +1113,9 @@ private struct TarHeader {
       if first & 0x80 != 0 {
         // GNU base-256 numeric field. Negative values are invalid for sizes,
         // ids, modes and timestamps.
-        guard first != 0xFF else {
+        // High bit marks base-256; bit 0x40 is the sign bit, so 0xC0...0xFF
+        // are negative values.
+        guard first & 0x40 == 0 else {
           throw BootcOCIError.invalidLayer("negative tar numeric field")
         }
         var value = UInt64(first & 0x7F)
@@ -1085,7 +1175,9 @@ private struct TarHeader {
       throw BootcOCIError.invalidLayer("tar header checksum mismatch")
     }
     let namePart = string(0, 100)
-    let prefix = string(345, 155)
+    let magic = Array(bytes[257..<263])
+    let isUSTAR = magic == Array("ustar\0".utf8)
+    let prefix = isUSTAR ? string(345, 155) : ""
     name = prefix.isEmpty ? namePart : prefix + "/" + namePart
     mode = try numeric32(100, 8)
     uid = try numeric32(108, 8)
@@ -1252,9 +1344,12 @@ final class TarLayerExtractor {
         break
       }
       var size = header.size
-      if let paxSize = pendingPax["size"].flatMap({ String(data: $0, encoding: .utf8) }),
-        let parsed = UInt64(paxSize)
-      {
+      if let rawSize = pendingPax["size"] {
+        guard let paxSize = String(data: rawSize, encoding: .utf8),
+          let parsed = UInt64(paxSize)
+        else {
+          throw BootcOCIError.invalidLayer("invalid PAX size")
+        }
         size = parsed
       }
       guard size <= maximumTarEntryBytes else {
@@ -1286,20 +1381,27 @@ final class TarLayerExtractor {
       pendingLongLink = nil
 
       var uid = header.uid
-      if let text = pax["uid"].flatMap({ String(data: $0, encoding: .utf8) }), let v = UInt32(text)
-      {
-        uid = v
+      if let rawUID = pax["uid"] {
+        guard let text = String(data: rawUID, encoding: .utf8), let value = UInt32(text) else {
+          throw BootcOCIError.invalidLayer("invalid PAX uid")
+        }
+        uid = value
       }
       var gid = header.gid
-      if let text = pax["gid"].flatMap({ String(data: $0, encoding: .utf8) }), let v = UInt32(text)
-      {
-        gid = v
+      if let rawGID = pax["gid"] {
+        guard let text = String(data: rawGID, encoding: .utf8), let value = UInt32(text) else {
+          throw BootcOCIError.invalidLayer("invalid PAX gid")
+        }
+        gid = value
       }
       var mtime = header.mtime
-      if let text = pax["mtime"].flatMap({ String(data: $0, encoding: .utf8) }),
-        let v = Double(text), v.isFinite
-      {
-        mtime = v > 0 && v < Double(UInt32.max) ? UInt32(v) : 0
+      if let rawMTime = pax["mtime"] {
+        guard let text = String(data: rawMTime, encoding: .utf8),
+          let value = Double(text), value.isFinite, value >= 0, value <= Double(UInt32.max)
+        else {
+          throw BootcOCIError.invalidLayer("invalid PAX mtime")
+        }
+        mtime = UInt32(value)
       }
       var xattrs: [String: Data] = [:]
       var xattrBytes = 0
@@ -1451,7 +1553,7 @@ final class TarLayerExtractor {
 
   private func streamToBlob(_ handle: FileHandle, count: UInt64) throws {
     var remaining = count
-    guard blobOffset <= (64 << 30) - count else {
+    guard blobOffset <= maximumTotalLayerBytes - count else {
       throw BootcOCIError.invalidLayer("rootfs content exceeds size limit")
     }
     while remaining > 0 {
@@ -1532,6 +1634,9 @@ final class TarLayerExtractor {
           let remaining = Array(queue[(index + 1)...])
           if target.hasPrefix("/") { node = root }
           queue = targetComponents + remaining
+          guard queue.count <= 512 else {
+            throw BootcOCIError.invalidLayer("symlink expansion creates too many path components")
+          }
           index = 0
           continue
         }

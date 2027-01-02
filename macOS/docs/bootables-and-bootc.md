@@ -139,7 +139,8 @@ build directly as an Aurora flavour (see
      `esp/aurora/stage1.macho` (and that the Mach-O has a valid Mach-O/fat
      magic) before writing `aurora_stage1.qualified_machines`. If the image
      also carries `esp/aurora/stage1-secure.macho`, `secureMachoSha256` is
-     mandatory and verified too. Qualification decoding runs the same
+     mandatory and verified too; pinning `secureMachoSha256` when the file is
+     absent fails closed. Qualification decoding runs the same
      schema/digest/board checks; on macOS board ids and firmware versions must
      match the sealed inspection policy. It never fabricates board/firmware
      qualification from the host policy.
@@ -147,21 +148,26 @@ build directly as an Aurora flavour (see
 3. **`BootcOCI`, `Ext4ImageWriter`, `BootcImageBuilder` and `BootcDiskImageBuilder`**
    (`macOS/Sources/AuroraBootc/`):
    - Pulls OCI manifests/layers over HTTPS with public-host checks (including
-     NAT64/6to4/Teredo/private IPv6 and IPv4 ranges), HTTPS-only redirects
-     (stripping Authorization on cross-host hops), auth realms restricted to
-     the registry's own DNS domain, bearer tokens keyed by `(registry, repo)`,
-     bounded manifest/config/token reads, strict `sha256:<64-hex>` descriptor
-     validation, and layer digest + size verification. Layers stream to disk
-     through a capped URLSession data delegate so oversized responses are
-     aborted before exhausting disk; they download in parallel but are applied
-     strictly in manifest order so whiteouts stay correct.
+     NAT64/6to4/Teredo/private IPv6, IPv4-mapped/translated/compatible forms and
+     IPv4 ranges), HTTPS-only redirects (stripping Authorization on cross-host
+     hops), auth realms restricted to an explicit registry/auth-host allowlist
+     (same host plus Docker Hub `auth.docker.io`), bearer tokens keyed by
+     `(registry, repo)`, bounded manifest/config/token reads, strict
+     `sha256:<64-hex>` descriptor validation, and layer digest + size
+     verification. Layers stream to disk through a capped URLSession data
+     delegate so oversized responses are aborted before exhausting disk; layer
+     count and aggregate compressed/uncompressed bytes are capped before
+     extraction, and layers apply strictly in manifest order so whiteouts stay
+     correct.
    - Decompresses gzip via the system `/usr/bin/gzip` with output size limits
      and zstd only via root-owned absolute `dlopen` paths (no relative
      `libzstd.1.dylib`, no Homebrew/user-writable paths or executables).
-   - Tar extraction validates header checksums, GNU base-256 fields, USTAR
-     `prefix`, bounded PAX metadata, paths (no traversal), symlink resolution
-     with cycle limits (preserving merged-`/usr` links), strips setuid/setgid
-     from non-root entries, and skips device/FIFO/socket nodes from layers.
+   - Tar extraction validates header checksums, rejects negative/overflowing
+     GNU base-256 and PAX numeric fields, reads USTAR `prefix` only with valid
+     USTAR magic, bounds PAX metadata/entries/nodes/hardlinks and symlink
+     expansion, rejects directory hardlinks and path traversal, resolves
+     symlinks with cycle limits (preserving merged-`/usr` links), strips
+     setuid/setgid from non-root entries, and skips device/FIFO/socket nodes.
    - Writes ext4 `root.img` and `boot.img` directly in Swift (no `mkfs` on the
      Mac), including depth-1 extent trees for files with more than four extents,
      failing closed on block exhaustion. It assembles the m1n1/U-Boot stage 2

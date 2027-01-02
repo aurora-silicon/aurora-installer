@@ -21,12 +21,18 @@ func isPrivateIPv4(_ bytes: [UInt8]) -> Bool {
 
 func isPrivateIPv6(_ bytes: [UInt8]) -> Bool {
   guard bytes.count == 16 else { return true }
+  // IPv4-mapped (::ffff:0:0/96) and IPv4-translated (::ffff:0:0:0/96) forms.
   if bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xFF, bytes[11] == 0xFF {
-    return isPrivateIPv4(Array(bytes[12..<16]))
+    return true
   }
-  if bytes[0..<15].allSatisfy({ $0 == 0 }) { return true }
+  if bytes[0..<8].allSatisfy({ $0 == 0 }), bytes[8] == 0xFF, bytes[9] == 0xFF {
+    return true
+  }
+  // IPv4-compatible (including :: and ::1) and unspecified forms.
+  if bytes[0..<12].allSatisfy({ $0 == 0 }) { return true }
   if bytes[0] == 0xFC || bytes[0] == 0xFD { return true }
-  if bytes[0] == 0xFE, (bytes[1] & 0xC0) == 0x80 { return true }
+  // Link-local (fe80::/10) and deprecated site-local (fec0::/10).
+  if bytes[0] == 0xFE, (bytes[1] & 0x80) != 0 { return true }
   if bytes[0] == 0xFF { return true }
   // NAT64 well-known/local-use, 6to4, Teredo, documentation blocks.
   if bytes[0] == 0x00, bytes[1] == 0x64, bytes[2] == 0xFF, bytes[3] == 0x9B { return true }
@@ -63,15 +69,19 @@ func validatePublicHost(_ host: String) throws {
   var sawAddress = false
   var current: UnsafeMutablePointer<addrinfo>? = first
   while let info = current {
+    let family = Int32(info.pointee.ai_family)
+    guard family == AF_INET || family == AF_INET6 else {
+      throw BootcOCIError.hostNotPublic(host)
+    }
     if let address = info.pointee.ai_addr {
       sawAddress = true
-      if Int32(info.pointee.ai_family) == AF_INET {
+      if family == AF_INET {
         let parsed = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { pointer in
           var addr = pointer.pointee.sin_addr
           return withUnsafeBytes(of: &addr) { Array($0) }
         }
         if isPrivateIPv4(parsed) { throw BootcOCIError.hostNotPublic(host) }
-      } else if Int32(info.pointee.ai_family) == AF_INET6 {
+      } else {
         let parsed = address.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { pointer in
           var addr = pointer.pointee.sin6_addr
           return withUnsafeBytes(of: &addr) { Array($0) }

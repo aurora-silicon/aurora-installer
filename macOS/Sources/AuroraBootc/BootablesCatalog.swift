@@ -216,7 +216,8 @@ private final class CatalogRedirectDelegate: NSObject, URLSessionTaskDelegate,
     completionHandler: @escaping (URLRequest?) -> Void
   ) {
     guard let url = request.url, BootablesCatalog.isAllowedCatalogURL(url),
-      url.host?.lowercased() == allowedHost
+      let host = url.host?.lowercased(), host == allowedHost,
+      (try? validatePublicHost(host)) != nil
     else {
       completionHandler(nil)
       return

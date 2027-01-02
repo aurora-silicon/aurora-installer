@@ -210,7 +210,11 @@ public final class Ext4ImageWriter {
   ) throws {
     let id = ObjectIdentifier(node)
     if node !== parent {
-      linkCounts[id, default: 0] += 1
+      let current = linkCounts[id, default: 0]
+      guard current < UInt16.max - 1 else {
+        throw Ext4ImageError.invalidTree("too many hard links to one inode")
+      }
+      linkCounts[id] = current + 1
     }
     if visited.contains(id) {
       if node.kind == .directory { throw Ext4ImageError.invalidTree("hard-linked directory") }

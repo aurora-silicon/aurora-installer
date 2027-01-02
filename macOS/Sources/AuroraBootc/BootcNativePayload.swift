@@ -242,6 +242,9 @@ public final class BootcNativePayloadBuilder {
         throw BootcNativePayloadError.invalidQualification(
           "esp/aurora/stage1-secure.macho is not a Mach-O or fat Mach-O binary")
       }
+    } else if qualification.secureMachoSha256 != nil {
+      throw BootcNativePayloadError.invalidQualification(
+        "secureMachoSha256 is pinned but esp/aurora/stage1-secure.macho is missing")
     }
     for name in images.espFiles.keys where !Self.isSafeESPMemberName(name) {
       throw BootcNativePayloadError.invalidName(name)

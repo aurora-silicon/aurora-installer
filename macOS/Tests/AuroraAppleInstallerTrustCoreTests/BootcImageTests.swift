@@ -418,6 +418,11 @@
       XCTAssertFalse(
         BootcOCIClient.isAllowedRealmHost("auth.evil.example", registryHost: "registry-1.docker.io")
       )
+      XCTAssertFalse(
+        BootcOCIClient.isAllowedRealmHost(
+          "auth.tenant2.co.uk", registryHost: "registry.tenant1.co.uk"))
+      XCTAssertTrue(
+        BootcOCIClient.isAllowedRealmHost("ghcr.io", registryHost: "ghcr.io"))
       XCTAssertTrue(isPrivateIPv6([0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4]))
       XCTAssertTrue(isPrivateIPv6([0x20, 0x02, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))
       XCTAssertFalse(
