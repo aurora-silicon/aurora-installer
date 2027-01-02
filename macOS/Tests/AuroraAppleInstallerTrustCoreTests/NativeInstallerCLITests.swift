@@ -467,6 +467,10 @@
       ])
       XCTAssertEqual(
         Set(try JSONDecoder().decode([BootablesEntry].self, from: pinned).map(\.id)), appleIDs)
+      XCTAssertTrue(
+        BootcInstallPlan.isValidCosignIdentity(
+          #"^https://github\.com/tuna-os/tunaOS/\.github/workflows/[^@]+@refs/heads/main$"#,
+          source: "tuna-os/tunaOS"))
       await assertBootablesError(
         .catalogDigestMismatch("sha256:" + String(repeating: "0", count: 64)),
         [

@@ -775,12 +775,13 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
       String.init)
     guard !alternatives.isEmpty else { return false }
     for alt in alternatives {
-      guard !alt.isEmpty, alt == alt.lowercased(), Self.isSafeRepoName(alt) else { return false }
+      guard !alt.isEmpty, Self.isSafeRepoName(alt) else { return false }
     }
     if let source {
       let parts = source.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-      guard parts.count == 2, owner == parts[0].lowercased(),
-        alternatives.contains(parts[1].lowercased())
+      let lowered = alternatives.map { $0.lowercased() }
+      guard parts.count == 2, owner.lowercased() == parts[0].lowercased(),
+        lowered.contains(parts[1].lowercased())
       else { return false }
     }
     let workflowPrefix = "\\.github/workflows/"
@@ -800,14 +801,16 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
       return false
     }
     return value.allSatisfy { ch in
-      (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch == "-"
+      (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9")
+        || ch == "-"
     }
   }
 
   private static func isSafeRepoName(_ value: String) -> Bool {
     guard !value.isEmpty, value.count <= 100 else { return false }
     return value.allSatisfy { ch in
-      (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch == "." || ch == "_" || ch == "-"
+      (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9")
+        || ch == "." || ch == "_" || ch == "-"
     }
   }
 
