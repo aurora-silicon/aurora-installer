@@ -89,9 +89,10 @@
         else { throw NativeInspectionError.invalidLayout }
         // Never offer to shrink an APFS container that belongs to an existing
         // Linux installation (such as an experimental APFS root container).
-        guard !known.contains(where: {
-          $0.overlaps(offsetBytes: part.offset, lengthBytes: part.size)
-        })
+        guard
+          !known.contains(where: {
+            $0.overlaps(offsetBytes: part.offset, lengthBytes: part.size)
+          })
         else { continue }
         guard resizeEligible(diskSize: snapshot.diskSize, free: facts.free, systems: facts.systems)
         else { continue }
