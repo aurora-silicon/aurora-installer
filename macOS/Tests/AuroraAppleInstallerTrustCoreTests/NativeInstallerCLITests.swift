@@ -192,7 +192,7 @@
               "architectures": ["arm64"],
               "hardware": ["apple", "asahi"],
               "signature": {
-                "key": "https://raw.githubusercontent.com/tuna-os/asahi-demo/main/cosign.pub"
+                "key": "https://raw.githubusercontent.com/tuna-os/asahi-demo/0123456789abcdef0123456789abcdef01234567/cosign.pub"
               },
               "check": {"ok": true, "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
               "hidden": false,
@@ -418,6 +418,9 @@
         "file:///tmp/catalog.json",
         "https://user:pass@bootables.org/v1/catalog.json",
         "https://bootables.org/v1/catalog.json#fragment",
+        "https://bootables.org:444/v1/catalog.json",
+        "https://127.0.0.1/v1/catalog.json",
+        "https://localhost/v1/catalog.json",
       ] {
         guard let url = URL(string: string) else {
           XCTFail("bad fixture URL \(string)")
@@ -466,8 +469,12 @@
     }
 
     func testBootablesCustomOCIUriPlan() async throws {
+      await assertBootablesError(
+        .unpinnedReference("ghcr.io/tuna-os/bonito:gnome-asahi"),
+        ["--oci-uri", "oci://ghcr.io/tuna-os/bonito:gnome-asahi", "--plan", "1"])
       let uriData = try await NativeInstallerCLI.run(arguments: [
         "bootables", "--oci-uri", "oci://ghcr.io/tuna-os/bonito:gnome-asahi", "--plan", "1",
+        "--allow-unpinned-oci", "1",
       ])
       let uriPlan = try JSONDecoder().decode(BootcInstallPlan.self, from: uriData)
       XCTAssertEqual(uriPlan.entryId, "custom")
@@ -476,6 +483,7 @@
       XCTAssertEqual(uriPlan.appleSiliconSupport, .asahi)
       XCTAssertEqual(uriPlan.backend, "composefs")
       XCTAssertTrue(uriPlan.preserveAuroraESP)
+      XCTAssertTrue(uriPlan.experimental)
       XCTAssertNil(uriPlan.cosignIssuer)
       XCTAssertNil(uriPlan.cosignIdentityRegexp)
       XCTAssertNil(uriPlan.cosignPublicKey)
@@ -491,6 +499,7 @@
       XCTAssertEqual(pinned.appleSiliconSupport, .aurora)
       XCTAssertEqual(pinned.rootFilesystem, "btrfs")
       XCTAssertEqual(pinned.backend, "ostree")
+      XCTAssertTrue(pinned.experimental)
 
       XCTAssertNil(BootcImageReference("ghcr.io/foo/bar"))
       XCTAssertNil(BootcImageReference("ghcr.io/Foo/bar:tag"))
@@ -498,6 +507,22 @@
       XCTAssertNil(BootcImageReference("ghcr.io/foo/bar@sha256:nothex"))
       XCTAssertNil(BootcImageReference("https://ghcr.io/foo/bar:tag"))
       XCTAssertNil(BootcImageReference("-ghcr.io/foo/bar:tag"))
+      XCTAssertNil(BootcImageReference("localhost/foo/bar:tag"))
+      XCTAssertNil(BootcImageReference("127.0.0.1:5000/foo/bar:tag"))
+      XCTAssertNil(BootcImageReference("169.254.169.254/foo/bar:tag"))
+      XCTAssertNil(BootcImageReference("evil.com:99999/foo/bar:tag"))
+      XCTAssertNil(BootcImageReference("a:b:c/foo/bar:tag"))
+      XCTAssertNil(BootcImageReference("ghcr.io/foo/../bar:tag"))
+      XCTAssertNil(BootcImageReference("ghcr.io/foo/bar:-tag"))
+      XCTAssertNil(BootcImageReference("ghcr.io/foo/bar:"))
+      XCTAssertNil(BootcImageReference("ghcr.io/foo/bar:tag:extra"))
+      XCTAssertNil(
+        BootcImageReference(
+          "ghcr.io/foo/bar@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ))
+      XCTAssertNil(BootcImageReference("ghcr.io/foo/bar:tag@sha256:xyz"))
+      XCTAssertNotNil(BootcImageReference("ghcr.io/foo/bar:Tag_1.0"))
+      XCTAssertNotNil(BootcImageReference("ghcr.io/foo/bar:_private"))
 
       await assertBootablesUsageError(["--oci-uri", "ghcr.io/tuna-os/bonito:gnome-asahi"])
       await assertBootablesUsageError([
@@ -514,9 +539,15 @@
         "--oci-uri", "ghcr.io/tuna-os/bonito:gnome-asahi", "--plan", "1", "--catalog",
         "catalog.json",
       ])
+      await assertBootablesUsageError(["--oci-uri", "", "--plan", "1"])
+      await assertBootablesUsageError(["--catalog", ""])
+      await assertBootablesUsageError([
+        "--oci-uri", "ghcr.io/tuna-os/bonito:gnome-asahi", "--plan", "1", "--apple-silicon", "1",
+      ])
+      await assertBootablesUsageError(["--id", "ohio", "--arch", "arm64"])
       await assertBootablesError(
         .missingAppleSiliconSupport("ghcr.io/tuna-os/bonito:latest"),
-        ["--oci-uri", "ghcr.io/tuna-os/bonito:latest", "--plan", "1"])
+        ["--oci-uri", "ghcr.io/tuna-os/bonito:latest", "--plan", "1", "--allow-unpinned-oci", "1"])
       await assertBootablesError(
         .invalidImageReference("http://ghcr.io/tuna-os/bonito:asahi"),
         ["--oci-uri", "http://ghcr.io/tuna-os/bonito:asahi", "--plan", "1"])
@@ -533,6 +564,9 @@
       await assertBootablesUsageError(catalog + ["--id", "aurora-demo", "--plan", "banana"])
       await assertBootablesUsageError(catalog + ["--plan", "1"])
       await assertBootablesUsageError(catalog + ["--id", "aurora-demo", "--filesystem", "ext4"])
+      await assertBootablesUsageError(
+        catalog + ["--id", "aurora-demo", "--disk-image", "/tmp/disk.img"])
+      await assertBootablesUsageError(["--disk-image", "/tmp/disk.img"])
       await assertBootablesUsageError(
         catalog + ["--id", "aurora-demo", "--image-ref", "ghcr.io/tuna-os/aurora-demo:stable"])
       await assertBootablesUsageError(catalog + ["--apple-silicon", "banana"])
@@ -569,27 +603,42 @@
       XCTAssertNil(asahiPlan.cosignIdentityRegexp)
       XCTAssertEqual(
         asahiPlan.cosignPublicKey,
-        "https://raw.githubusercontent.com/tuna-os/asahi-demo/main/cosign.pub")
+        "https://raw.githubusercontent.com/tuna-os/asahi-demo/0123456789abcdef0123456789abcdef01234567/cosign.pub"
+      )
 
       let overrideData = try await NativeInstallerCLI.run(arguments: [
-        "bootables", "--catalog", fixture.path, "--id", "ohio", "--plan", "1",
-        "--filesystem", "btrfs", "--image-ref", "ghcr.io/tuna-os/ohio:aurora-experimental",
+        "bootables", "--catalog", fixture.path, "--id", "aurora-demo", "--plan", "1",
+        "--filesystem", "btrfs", "--image-ref", "ghcr.io/tuna-os/aurora-demo:aurora@\(digestC)",
       ])
       let overridePlan = try JSONDecoder().decode(BootcInstallPlan.self, from: overrideData)
-      XCTAssertEqual(overridePlan.targetImageRef, "ghcr.io/tuna-os/ohio:aurora-experimental")
-      XCTAssertNil(overridePlan.targetDigest)
+      XCTAssertEqual(
+        overridePlan.targetImageRef, "ghcr.io/tuna-os/aurora-demo:aurora@\(digestC)")
+      XCTAssertEqual(overridePlan.targetDigest, digestC)
       XCTAssertEqual(overridePlan.appleSiliconSupport, .aurora)
       XCTAssertEqual(overridePlan.rootFilesystem, "btrfs")
-      XCTAssertEqual(overridePlan.cosignIssuer, "https://token.actions.githubusercontent.com")
+      XCTAssertNil(overridePlan.cosignIssuer)
+      XCTAssertNil(overridePlan.cosignIdentityRegexp)
+      XCTAssertNil(overridePlan.cosignPublicKey)
       XCTAssertTrue(overridePlan.experimental)
 
       let pinnedData = try await NativeInstallerCLI.run(arguments: [
         "bootables", "--catalog", fixture.path, "--id", "aurora-demo", "--plan", "1",
-        "--image-ref", "ghcr.io/tuna-os/aurora-demo@\(digestC)",
+        "--image-ref", "ghcr.io/tuna-os/aurora-demo:aurora-silicon@\(digestC)",
       ])
       let pinnedPlan = try JSONDecoder().decode(BootcInstallPlan.self, from: pinnedData)
       XCTAssertEqual(pinnedPlan.targetDigest, digestC)
       XCTAssertEqual(pinnedPlan.appleSiliconSupport, .aurora)
+      XCTAssertNil(pinnedPlan.cosignIssuer)
+      XCTAssertTrue(pinnedPlan.experimental)
+
+      let sameDigestData = try await NativeInstallerCLI.run(arguments: [
+        "bootables", "--catalog", fixture.path, "--id", "aurora-demo", "--plan", "1",
+        "--image-ref", "ghcr.io/tuna-os/aurora-demo:aurora-silicon@\(digestA)",
+      ])
+      let sameDigestPlan = try JSONDecoder().decode(BootcInstallPlan.self, from: sameDigestData)
+      XCTAssertEqual(sameDigestPlan.targetDigest, digestA)
+      XCTAssertEqual(sameDigestPlan.cosignIssuer, "https://token.actions.githubusercontent.com")
+      XCTAssertFalse(sameDigestPlan.experimental)
 
       await assertBootablesError(
         .missingAppleSiliconSupport("generic-arm"),
@@ -597,15 +646,30 @@
       await assertBootablesError(
         .unsupportedArchitecture("ohio"), catalog + ["--id", "ohio", "--plan", "1"])
       await assertBootablesError(
-        .imageReferenceMismatch("ohio"),
-        catalog + ["--id", "ohio", "--plan", "1", "--image-ref", "ghcr.io/evil/ohio:aurora"])
+        .unsupportedArchitecture("ohio"),
+        catalog + [
+          "--id", "ohio", "--plan", "1", "--image-ref",
+          "ghcr.io/tuna-os/ohio:aurora-silicon@\(digestC)",
+        ])
+      await assertBootablesError(
+        .imageReferenceMismatch("aurora-demo"),
+        catalog + [
+          "--id", "aurora-demo", "--plan", "1", "--image-ref",
+          "ghcr.io/evil/aurora-demo:aurora-silicon@\(digestC)",
+        ])
+      await assertBootablesError(
+        .unpinnedReference("ghcr.io/tuna-os/aurora-demo:aurora"),
+        catalog + [
+          "--id", "aurora-demo", "--plan", "1", "--image-ref", "ghcr.io/tuna-os/aurora-demo:aurora",
+        ])
       await assertBootablesError(
         .unsupportedFilesystem("xfs"),
         catalog + ["--id", "aurora-demo", "--plan", "1", "--filesystem", "xfs"])
       await assertBootablesError(
-        .invalidImageReference("ghcr.io/tuna-os/ohio:aurora bad"),
+        .invalidImageReference("ghcr.io/tuna-os/aurora-demo:aurora bad"),
         catalog + [
-          "--id", "ohio", "--plan", "1", "--image-ref", "ghcr.io/tuna-os/ohio:aurora bad",
+          "--id", "aurora-demo", "--plan", "1", "--image-ref",
+          "ghcr.io/tuna-os/aurora-demo:aurora bad",
         ])
       await assertBootablesError(
         .entryUnavailable("hidden-arm"), catalog + ["--id", "hidden-arm", "--plan", "1"])

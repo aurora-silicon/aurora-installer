@@ -1,5 +1,9 @@
 import Foundation
 
+#if canImport(FoundationNetworking)
+  import FoundationNetworking
+#endif
+
 /// Models and helpers for consuming the public Bootables catalog
 /// (`https://bootables.org/v1/catalog.json`) and generating `bootc`
 /// first-boot deployment plans that preserve Aurora Silicon's ESP and `vendorfw/`.
@@ -43,13 +47,14 @@ public struct BootablesCatalog: Codable, Sendable, Equatable {
     from url: URL = defaultURL,
     session: URLSession = .shared
   ) async throws -> BootablesCatalog {
-    guard Self.isAllowedCatalogURL(url) else {
+    guard Self.isAllowedCatalogURL(url), let host = url.host?.lowercased() else {
       throw BootablesError.invalidCatalogURL
     }
     var request = URLRequest(url: url)
     request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
     request.timeoutInterval = 30
-    let (bytes, response) = try await session.bytes(for: request)
+    let delegate = CatalogRedirectDelegate(allowedHost: host)
+    let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
     guard let http = response as? HTTPURLResponse else {
       throw BootablesError.invalidCatalogURL
     }
@@ -76,9 +81,40 @@ public struct BootablesCatalog: Codable, Sendable, Equatable {
     return try decode(from: data)
   }
 
-  private static func isAllowedCatalogURL(_ url: URL) -> Bool {
-    url.scheme == "https" && url.host?.isEmpty == false && url.user == nil
-      && url.password == nil && url.fragment == nil
+  static func isAllowedCatalogURL(_ url: URL) -> Bool {
+    guard url.scheme == "https", let host = url.host, Self.isValidHost(host),
+      url.user == nil, url.password == nil, url.fragment == nil,
+      url.port == nil || url.port == 443
+    else { return false }
+    return true
+  }
+
+  static func isValidHost(_ raw: String) -> Bool {
+    var host = raw.lowercased()
+    guard !host.isEmpty, host.count <= 253 else { return false }
+    if let colon = host.lastIndex(of: ":") {
+      guard host.firstIndex(of: ":") == colon else { return false }
+      let portText = host[host.index(after: colon)...]
+      guard !portText.isEmpty, portText.allSatisfy({ $0.isASCII && $0.isNumber }),
+        let port = Int(portText), (1...65535).contains(port)
+      else { return false }
+      host = String(host[..<colon])
+    }
+    guard host.contains(".") else { return false }
+    let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+    guard labels.count >= 2 else { return false }
+    for label in labels {
+      guard !label.isEmpty, label.count <= 63, !label.hasPrefix("-"), !label.hasSuffix("-") else {
+        return false
+      }
+      guard
+        label.allSatisfy({ ch in
+          (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch == "-"
+        })
+      else { return false }
+    }
+    guard let tld = labels.last, !tld.allSatisfy({ $0.isNumber }) else { return false }
+    return true
   }
 
   /// Filters catalog entries matching an architecture (`arm64`, `aarch64`, `amd64`).
@@ -117,6 +153,27 @@ public struct BootablesCatalog: Codable, Sendable, Equatable {
     default:
       return [arch.lowercased()]
     }
+  }
+}
+
+private final class CatalogRedirectDelegate: NSObject, URLSessionTaskDelegate,
+  @unchecked Sendable
+{
+  let allowedHost: String
+  init(allowedHost: String) { self.allowedHost = allowedHost }
+
+  func urlSession(
+    _ session: URLSession, task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+    completionHandler: @escaping (URLRequest?) -> Void
+  ) {
+    guard let url = request.url, BootablesCatalog.isAllowedCatalogURL(url),
+      url.host?.lowercased() == allowedHost
+    else {
+      completionHandler(nil)
+      return
+    }
+    completionHandler(request)
   }
 }
 
@@ -163,7 +220,7 @@ public struct BootablesEntry: Codable, Sendable, Equatable, Identifiable {
   /// returns `.none` because Apple Silicon Macs require the Aurora or Asahi
   /// kernel, GPU drivers, vendor firmware loader, and Stage 2 boot chain.
   public func appleSiliconSupport(imageRefOverride: String? = nil) -> AppleSiliconSupport {
-    if let imageRefOverride, Self.appleSiliconSupport(declaredInRef: imageRefOverride) != .none {
+    if let imageRefOverride {
       return Self.appleSiliconSupport(declaredInRef: imageRefOverride)
     }
     if let hardware {
@@ -172,7 +229,6 @@ public struct BootablesEntry: Codable, Sendable, Equatable, Identifiable {
       if categories.contains("asahi") { return .asahi }
       return .none
     }
-    if imageRefOverride != nil { return .none }
     let keywords = Set((keywords ?? []).map { $0.lowercased() })
     if keywords.contains("aurora-silicon") { return .aurora }
     if keywords.contains("asahi") { return .asahi }
@@ -188,17 +244,30 @@ public struct BootablesEntry: Codable, Sendable, Equatable, Identifiable {
     let withoutDigest =
       lower.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).first.map(
         String.init) ?? lower
-    let lastSlash = withoutDigest.lastIndex(of: "/") ?? withoutDigest.startIndex
-    let path = withoutDigest[lastSlash...]
-    var tag = ""
-    if let colon = path.lastIndex(of: ":") {
-      tag = String(path[path.index(after: colon)...])
+    let slashParts = withoutDigest.split(separator: "/", omittingEmptySubsequences: false)
+    guard let registry = slashParts.first, slashParts.count >= 2 else { return .none }
+    _ = registry
+    let lastSegment = String(slashParts.last ?? "")
+    let lastColon = lastSegment.lastIndex(of: ":")
+    let tag: String
+    let repoName: String
+    if let lastColon {
+      tag = String(lastSegment[lastSegment.index(after: lastColon)...])
+      repoName = String(lastSegment[..<lastColon])
+    } else {
+      tag = ""
+      repoName = lastSegment
     }
     let tagTokens = Self.tokens(in: tag)
-    if withoutDigest.contains("aurora-silicon") || tagTokens.contains("aurora") {
+    let repoNameLower = repoName.lowercased()
+    if tag == "aurora" || tag == "aurora-silicon" || tag.hasPrefix("aurora-silicon-")
+      || repoNameLower == "aurora-silicon" || repoNameLower.hasSuffix("-aurora-silicon")
+    {
       return .aurora
     }
-    if Self.tokens(in: withoutDigest).contains("asahi") || tagTokens.contains("asahi") {
+    if tag == "asahi" || tag.hasPrefix("asahi-") || tag.hasSuffix("-asahi")
+      || tagTokens.contains("asahi") || repoNameLower == "asahi"
+    {
       return .asahi
     }
     return .none
@@ -308,11 +377,7 @@ public struct BootcImageReference: Codable, Sendable, Equatable, CustomStringCon
   }
 
   private static func isValidRegistry(_ value: String) -> Bool {
-    guard !value.isEmpty, value.count <= 253 else { return false }
-    let allowed = Set("abcdefghijklmnopqrstuvwxyz0123456789.-:".utf8)
-    guard value.utf8.allSatisfy({ allowed.contains($0) }) else { return false }
-    guard value.contains(".") || value.contains(":") || value == "localhost" else { return false }
-    return !value.hasPrefix(".") && !value.hasSuffix(".") && !value.contains("..")
+    BootablesCatalog.isValidHost(value)
   }
 
   private static func isValidRepository(_ value: String) -> Bool {
@@ -322,7 +387,19 @@ public struct BootcImageReference: Codable, Sendable, Equatable, CustomStringCon
     guard value.utf8.allSatisfy({ allowed.contains($0) }) else { return false }
     let components = value.split(separator: "/", omittingEmptySubsequences: false)
     return components.allSatisfy { component in
-      !component.isEmpty && component != "." && component != ".."
+      guard !component.isEmpty else { return false }
+      let chars = Array(component)
+      guard let first = chars.first, let last = chars.last,
+        first.isLetter || first.isNumber, last.isLetter || last.isNumber
+      else { return false }
+      for (index, ch) in chars.enumerated() {
+        if ch == "." || ch == "_" || ch == "-" {
+          guard index > 0, index + 1 < chars.count else { return false }
+          let next = chars[index + 1]
+          guard next != ".", next != "_", next != "-" else { return false }
+        }
+      }
+      return true
     }
   }
 
@@ -374,6 +451,9 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
     cosignPublicKey: String? = nil,
     experimental: Bool = false
   ) throws {
+    guard schemaVersion == 1 else {
+      throw BootablesError.unsupportedSchemaVersion(schemaVersion)
+    }
     guard Self.supportedAppleSiliconFilesystems.contains(rootFilesystem) else {
       throw BootablesError.unsupportedFilesystem(rootFilesystem)
     }
@@ -383,11 +463,41 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
     guard appleSiliconSupport != .none else {
       throw BootablesError.missingAppleSiliconSupport(entryId)
     }
-    guard Self.isValidImageReference(targetImageRef) else {
+    guard preserveAuroraESP, preserveVendorFirmware, updateBootBinOnBoot else {
+      throw BootablesError.invalidPlan(
+        "bootc plans must preserve the ESP, vendor firmware and boot.bin")
+    }
+    guard Self.isValidImageReference(targetImageRef),
+      let parsedRef = BootcImageReference(targetImageRef)
+    else {
       throw BootablesError.invalidImageReference(targetImageRef)
     }
-    if let targetDigest, SHA256Digest(rawValue: targetDigest) == nil {
+    if let targetDigest {
+      guard SHA256Digest(rawValue: targetDigest) != nil else {
+        throw BootablesError.invalidDigest(targetImageRef)
+      }
+      if let embedded = parsedRef.digest, embedded != targetDigest {
+        throw BootablesError.invalidDigest(targetImageRef)
+      }
+    } else if !experimental {
       throw BootablesError.invalidDigest(targetImageRef)
+    }
+    if let issuer = cosignIssuer {
+      guard issuer == "https://token.actions.githubusercontent.com",
+        let identity = cosignIdentityRegexp,
+        Self.isValidCosignIdentity(identity, source: nil)
+      else { throw BootablesError.invalidCosignMetadata(entryId) }
+    } else if cosignIdentityRegexp != nil {
+      throw BootablesError.invalidCosignMetadata(entryId)
+    }
+    if let key = cosignPublicKey {
+      guard cosignIssuer == nil, cosignIdentityRegexp == nil,
+        Self.isValidCosignPublicKey(key, source: nil)
+      else { throw BootablesError.invalidCosignMetadata(entryId) }
+    }
+    if !experimental && cosignIssuer == nil && cosignIdentityRegexp == nil && cosignPublicKey == nil
+    {
+      throw BootablesError.missingCosignMetadata(entryId)
     }
     self.schemaVersion = schemaVersion
     self.entryId = entryId
@@ -403,6 +513,32 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
     self.cosignIdentityRegexp = cosignIdentityRegexp
     self.cosignPublicKey = cosignPublicKey
     self.experimental = experimental
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case schemaVersion, entryId, targetImageRef, targetDigest, backend, appleSiliconSupport
+    case rootFilesystem, preserveAuroraESP, preserveVendorFirmware, updateBootBinOnBoot
+    case cosignIssuer, cosignIdentityRegexp, cosignPublicKey, experimental
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    try self.init(
+      schemaVersion: try c.decode(Int.self, forKey: .schemaVersion),
+      entryId: try c.decode(String.self, forKey: .entryId),
+      targetImageRef: try c.decode(String.self, forKey: .targetImageRef),
+      targetDigest: try c.decodeIfPresent(String.self, forKey: .targetDigest),
+      backend: try c.decode(String.self, forKey: .backend),
+      appleSiliconSupport: try c.decode(AppleSiliconSupport.self, forKey: .appleSiliconSupport),
+      rootFilesystem: try c.decodeIfPresent(String.self, forKey: .rootFilesystem) ?? "ext4",
+      preserveAuroraESP: try c.decodeIfPresent(Bool.self, forKey: .preserveAuroraESP) ?? true,
+      preserveVendorFirmware: try c.decodeIfPresent(Bool.self, forKey: .preserveVendorFirmware)
+        ?? true,
+      updateBootBinOnBoot: try c.decodeIfPresent(Bool.self, forKey: .updateBootBinOnBoot) ?? true,
+      cosignIssuer: try c.decodeIfPresent(String.self, forKey: .cosignIssuer),
+      cosignIdentityRegexp: try c.decodeIfPresent(String.self, forKey: .cosignIdentityRegexp),
+      cosignPublicKey: try c.decodeIfPresent(String.self, forKey: .cosignPublicKey),
+      experimental: try c.decodeIfPresent(Bool.self, forKey: .experimental) ?? false)
   }
 
   /// Builds a `BootcInstallPlan` from a Bootables catalog entry.
@@ -432,6 +568,9 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
     let architectures = Set((entry.architectures ?? []).map { $0.lowercased() })
     let supportsARM64 = architectures.contains("arm64") || architectures.contains("aarch64")
     let entryRepository = entry.image.lowercased()
+    guard supportsARM64 else {
+      throw BootablesError.unsupportedArchitecture(entry.id)
+    }
 
     let chosenRef: String
     let targetDigest: String?
@@ -443,17 +582,23 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
       guard Self.repository(of: imageRefOverride) == entryRepository else {
         throw BootablesError.imageReferenceMismatch(entry.id)
       }
+      guard let pinned = try Self.embeddedDigest(in: imageRefOverride) else {
+        throw BootablesError.unpinnedReference(imageRefOverride)
+      }
       support = entry.appleSiliconSupport(imageRefOverride: imageRefOverride)
       guard support != .none else {
         throw BootablesError.missingAppleSiliconSupport(entry.id)
       }
       chosenRef = imageRefOverride
-      targetDigest = try Self.embeddedDigest(in: imageRefOverride)
+      targetDigest = pinned
     } else {
-      guard supportsARM64 else {
-        throw BootablesError.unsupportedArchitecture(entry.id)
+      let escapeRef: String?
+      if let escape = entry.escapeHatch, escape.available == true {
+        escapeRef = escape.imageRef
+      } else {
+        escapeRef = nil
       }
-      let chosen = entry.escapeHatch?.imageRef ?? entry.imageRef
+      let chosen = escapeRef ?? entry.imageRef
       guard Self.isValidImageReference(chosen) else {
         throw BootablesError.invalidImageReference(chosen)
       }
@@ -461,7 +606,7 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
         throw BootablesError.imageReferenceMismatch(entry.id)
       }
       chosenRef = chosen
-      if entry.escapeHatch?.imageRef != nil {
+      if escapeRef != nil {
         guard let pinned = try Self.embeddedDigest(in: chosen), pinned == catalogDigest else {
           throw BootablesError.invalidDigest(entry.id)
         }
@@ -477,7 +622,13 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
         throw BootablesError.missingAppleSiliconSupport(entry.id)
       }
     }
-    let cosign = try Self.cosignMetadata(for: entry)
+    // An `--image-ref` to a different digest is not the artifact the catalog
+    // checked: it is pinned by the caller but has no inherited cosign trust.
+    let overriddenDigest = imageRefOverride != nil && targetDigest != catalogDigest
+    let cosign =
+      overriddenDigest
+      ? (issuer: nil, identityRegexp: nil, publicKey: nil)
+      : try Self.cosignMetadata(for: entry)
     return try BootcInstallPlan(
       entryId: entry.id,
       targetImageRef: chosenRef,
@@ -491,7 +642,7 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
       cosignIssuer: cosign.issuer,
       cosignIdentityRegexp: cosign.identityRegexp,
       cosignPublicKey: cosign.publicKey,
-      experimental: entry.experimental ?? false
+      experimental: overriddenDigest || (entry.experimental ?? false)
     )
   }
 
@@ -502,10 +653,14 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
     ociReference: String,
     rootFilesystem: String = "ext4",
     backend: String = "composefs",
-    appleSiliconSupport: AppleSiliconSupport? = nil
+    appleSiliconSupport: AppleSiliconSupport? = nil,
+    allowUnpinnedOCI: Bool = false
   ) throws -> BootcInstallPlan {
     guard let parsed = BootcImageReference(ociReference) else {
       throw BootablesError.invalidImageReference(ociReference)
+    }
+    if parsed.digest == nil, !allowUnpinnedOCI {
+      throw BootablesError.unpinnedReference(parsed.canonical)
     }
     let support = appleSiliconSupport ?? parsed.appleSiliconSupport
     guard support != .none else {
@@ -521,22 +676,13 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
       preserveAuroraESP: true,
       preserveVendorFirmware: true,
       updateBootBinOnBoot: true,
-      experimental: false
+      experimental: true
     )
   }
 
   static func isValidImageReference(_ ref: String) -> Bool {
-    let bytes = Array(ref.utf8)
-    guard !bytes.isEmpty, bytes.count <= 512, bytes[0] != 45 else { return false }
-    let punctuation = Set("._-:/@+".utf8)
-    func isAlphanumeric(_ byte: UInt8) -> Bool {
-      (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
-    }
-    guard isAlphanumeric(bytes[0]) else { return false }
-    guard bytes.allSatisfy({ isAlphanumeric($0) || punctuation.contains($0) }) else {
-      return false
-    }
-    return ref.contains("/")
+    guard let parsed = BootcImageReference(ref) else { return false }
+    return parsed.canonical == ref
   }
 
   private static func repository(of reference: String) -> String {
@@ -560,11 +706,148 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
     return value
   }
 
+  static func isValidCosignIdentity(_ identity: String, source: String?) -> Bool {
+    guard !identity.isEmpty, identity.count <= 1024,
+      identity.hasPrefix("^https://github\\.com/"), identity.hasSuffix("$"),
+      !identity.contains("(?"),
+      identity.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f })
+    else { return false }
+    var depth = 0
+    var escaped = false
+    var inClass = false
+    for ch in identity {
+      if escaped {
+        escaped = false
+        continue
+      }
+      if ch == "\\" {
+        escaped = true
+        continue
+      }
+      if inClass {
+        if ch == "]" { inClass = false }
+        continue
+      }
+      switch ch {
+      case "[": inClass = true
+      case "(": depth += 1
+      case ")":
+        depth -= 1
+        if depth < 0 { return false }
+      case "|":
+        if depth == 0 { return false }
+      default: break
+      }
+    }
+    guard depth == 0, !inClass else { return false }
+    let prefix = "^https://github\\.com/"
+    var rest = String(identity.dropFirst(prefix.count))
+    guard let firstSlash = rest.firstIndex(of: "/") else { return false }
+    let owner = String(rest[..<firstSlash])
+    guard Self.isSafeGitHubOwner(owner) else { return false }
+    rest = String(rest[rest.index(after: firstSlash)...])
+    let repoPattern: String
+    if rest.hasPrefix("(") {
+      guard let close = rest.firstIndex(of: ")") else { return false }
+      repoPattern = String(rest[rest.index(after: rest.startIndex)..<close])
+      rest = String(rest[rest.index(after: close)...])
+    } else {
+      guard let slash = rest.firstIndex(of: "/") else { return false }
+      repoPattern = String(rest[..<slash])
+      rest = String(rest[slash...])
+    }
+    guard rest.hasPrefix("/") else { return false }
+    rest.removeFirst()
+    let alternatives = repoPattern.split(separator: "|", omittingEmptySubsequences: false).map(
+      String.init)
+    guard !alternatives.isEmpty else { return false }
+    for alt in alternatives {
+      guard !alt.isEmpty, alt == alt.lowercased(), Self.isSafeRepoName(alt) else { return false }
+    }
+    if let source {
+      let parts = source.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+      guard parts.count == 2, owner == parts[0].lowercased(),
+        alternatives.contains(parts[1].lowercased())
+      else { return false }
+    }
+    let workflowPrefix = "\\.github/workflows/"
+    guard rest.hasPrefix(workflowPrefix) else { return false }
+    let tail = String(rest.dropFirst(workflowPrefix.count))
+    guard let marker = tail.range(of: "@refs/heads/") else { return false }
+    let workflow = String(tail[..<marker.lowerBound])
+    let branch = String(tail[marker.upperBound...])
+    guard Self.isSafeWorkflowPattern(workflow), Self.isSafeBranchPattern(branch) else {
+      return false
+    }
+    return true
+  }
+
+  private static func isSafeGitHubOwner(_ value: String) -> Bool {
+    guard !value.isEmpty, value.count <= 39, value.first != "-", value.last != "-" else {
+      return false
+    }
+    return value.allSatisfy { ch in
+      (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch == "-"
+    }
+  }
+
+  private static func isSafeRepoName(_ value: String) -> Bool {
+    guard !value.isEmpty, value.count <= 100 else { return false }
+    return value.allSatisfy { ch in
+      (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch == "." || ch == "_" || ch == "-"
+    }
+  }
+
+  private static func isSafeWorkflowPattern(_ value: String) -> Bool {
+    guard !value.isEmpty, value.count <= 128, !value.contains(".*"), !value.contains(".+"),
+      !value.contains("|")
+    else { return false }
+    let allowed = Set(
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-\\[]^+*?$@".utf8)
+    return value.utf8.allSatisfy { allowed.contains($0) }
+  }
+
+  private static func isSafeBranchPattern(_ value: String) -> Bool {
+    guard !value.isEmpty, value.count <= 128, !value.contains(".*"), !value.contains(".+"),
+      !value.contains("|")
+    else { return false }
+    let allowed = Set(
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/\\[]^+*?$@".utf8)
+    return value.utf8.allSatisfy { allowed.contains($0) }
+  }
+
+  static func isValidCosignPublicKey(_ key: String, source: String?) -> Bool {
+    guard !key.contains(where: { $0.isWhitespace || $0.isNewline }),
+      let url = URL(string: key), url.scheme == "https", url.host == "raw.githubusercontent.com",
+      url.port == nil, url.user == nil, url.password == nil, url.query == nil,
+      url.fragment == nil, url.path.hasPrefix("/"), !url.path.contains("//"),
+      !url.path.contains("%")
+    else { return false }
+    let components = url.path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+      .map(String.init)
+    guard components.count >= 4, components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+      components.last?.hasSuffix(".pub") == true,
+      components[2].count == 40,
+      components[2].allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") })
+    else { return false }
+    if let source {
+      let parts = source.lowercased().split(separator: "/", omittingEmptySubsequences: false).map(
+        String.init)
+      guard parts.count == 2, components[0] == parts[0], components[1] == parts[1] else {
+        return false
+      }
+    }
+    return true
+  }
+
   private static func cosignMetadata(
     for entry: BootablesEntry
   ) throws -> (issuer: String?, identityRegexp: String?, publicKey: String?) {
     guard let signature = entry.signature else {
       throw BootablesError.missingCosignMetadata(entry.id)
+    }
+    guard (signature.keyless != nil) != (signature.key != nil) else {
+      throw BootablesError.invalidCosignMetadata(entry.id)
     }
     if let keyless = signature.keyless {
       let issuer = keyless.issuer ?? ""
@@ -572,29 +855,14 @@ public struct BootcInstallPlan: Codable, Sendable, Equatable {
         throw BootablesError.invalidCosignMetadata(entry.id)
       }
       guard let identity = keyless.identityRegexp,
-        !identity.isEmpty,
-        identity.count <= 1024,
-        identity.hasPrefix("^https://github\\.com/"),
-        identity.hasSuffix("$"),
-        identity.unicodeScalars.allSatisfy({ scalar in
-          scalar.value >= 0x20 && scalar.value != 0x7f
-        })
+        Self.isValidCosignIdentity(identity, source: entry.source)
       else {
         throw BootablesError.invalidCosignMetadata(entry.id)
       }
       return (issuer, identity, nil)
     }
     if let key = signature.key {
-      guard let url = URL(string: key),
-        url.scheme == "https",
-        url.host == "raw.githubusercontent.com",
-        url.user == nil,
-        url.password == nil,
-        url.fragment == nil,
-        url.query == nil,
-        url.path.hasSuffix(".pub"),
-        !key.contains(where: { $0.isWhitespace || $0.isNewline })
-      else {
+      guard Self.isValidCosignPublicKey(key, source: entry.source) else {
         throw BootablesError.invalidCosignMetadata(entry.id)
       }
       return (nil, nil, key)
@@ -616,6 +884,8 @@ public enum BootablesError: Error, CustomStringConvertible, Equatable, Sendable 
   case invalidDigest(String)
   case invalidImageReference(String)
   case imageReferenceMismatch(String)
+  case unpinnedReference(String)
+  case invalidPlan(String)
   case unsupportedFilesystem(String)
   case unsupportedBackend(String)
   case missingAppleSiliconSupport(String)
@@ -648,6 +918,10 @@ public enum BootablesError: Error, CustomStringConvertible, Equatable, Sendable 
       return "invalid OCI image reference '\(ref)'"
     case .imageReferenceMismatch(let id):
       return "image reference does not match the repository for bootables entry '\(id)'"
+    case .unpinnedReference(let ref):
+      return "OCI image reference must be pinned with @sha256: \(ref)"
+    case .invalidPlan(let reason):
+      return "invalid bootc plan: \(reason)"
     case .unsupportedFilesystem(let fs):
       return "unsupported root filesystem '\(fs)' for Apple Silicon bootc (use ext4 or btrfs)"
     case .unsupportedBackend(let backend):

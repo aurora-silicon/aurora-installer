@@ -31,10 +31,12 @@
                       --machine MACHINE --board BOARD --stub-url URL --work DIR --out DIR
         bootables     [--catalog URL|FILE] [--arch arm64] [--apple-silicon <0|1>]
                       [--id ID] [--plan <0|1>] [--filesystem <ext4|btrfs>]
-                      [--image-ref REF] [--out FILE]
+                      [--image-ref REF] [--out FILE] [--prepare DIR]
+                      [--disk-image FILE]
                       or: bootables --oci-uri REF --plan 1 [--support <aurora|asahi>]
                           [--filesystem <ext4|btrfs>] [--backend <composefs|ostree>]
-                          [--out FILE]
+                          [--allow-unpinned-oci <0|1>] [--prepare DIR]
+                          [--disk-image FILE] [--out FILE]
       """
 
     public static func run(arguments: [String]) async throws -> Data {
@@ -417,12 +419,64 @@
 
     // MARK: - bootables
 
+    private static func readBoundedRegularFile(path: String, maximum: Int) throws -> Data {
+      var st = stat()
+      guard lstat(path, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
+        throw ExecutionError("catalog file must be a regular non-symlink file")
+      }
+      guard st.st_size >= 0, st.st_size <= off_t(maximum) else {
+        throw ExecutionError("catalog file exceeds \(maximum) bytes")
+      }
+      let fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+      guard fd >= 0 else { throw ExecutionError("cannot open catalog file") }
+      defer { close(fd) }
+      var fst = stat()
+      guard fstat(fd, &fst) == 0, fst.st_mode & S_IFMT == S_IFREG,
+        fst.st_size >= 0, fst.st_size <= off_t(maximum)
+      else { throw ExecutionError("catalog file changed while opening") }
+      var data = Data()
+      var buffer = [UInt8](repeating: 0, count: 65_536)
+      while true {
+        let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+        if count < 0 {
+          if errno == EINTR { continue }
+          throw ExecutionError("cannot read catalog file")
+        }
+        if count == 0 { break }
+        data.append(contentsOf: buffer[0..<count])
+        guard data.count <= maximum else {
+          throw ExecutionError("catalog file exceeds \(maximum) bytes")
+        }
+      }
+      return data
+    }
+
+    private static func nonEmptyOption(_ options: [String: String], _ name: String) throws
+      -> String?
+    {
+      guard let value = options[name] else { return nil }
+      guard !value.isEmpty else { throw UsageError("--\(name) cannot be empty") }
+      return value
+    }
+
+    private static func boolOption(
+      _ options: [String: String], _ name: String, default defaultValue: Bool
+    ) throws -> Bool {
+      guard let value = options[name] else { return defaultValue }
+      switch value {
+      case "1", "true": return true
+      case "0", "false": return false
+      default: throw UsageError("--\(name) expects 0 or 1")
+      }
+    }
+
     private static func runBootables(_ args: [String]) async throws -> Data {
       let options = try parseOptions(
         args,
         allowed: [
           "catalog", "arch", "apple-silicon", "id", "plan", "filesystem", "image-ref",
-          "oci-uri", "support", "backend", "out",
+          "oci-uri", "support", "backend", "allow-unpinned-oci", "prepare", "disk-image",
+          "out",
         ]
       )
       let planValue = options["plan"] ?? "0"
@@ -435,12 +489,21 @@
         throw UsageError("--apple-silicon expects 0 or 1")
       }
       let requireAppleSilicon = appleSiliconValue == "1" || appleSiliconValue == "true"
-      let ociURI = options["oci-uri"].flatMap { $0.isEmpty ? nil : $0 }
-      if options["oci-uri"] != nil && ociURI == nil {
-        throw UsageError("--oci-uri cannot be empty")
-      }
+      let catalogSource = try nonEmptyOption(options, "catalog")
+      let ociURI = try nonEmptyOption(options, "oci-uri")
+      let idValue = try nonEmptyOption(options, "id")
+      let imageRef = try nonEmptyOption(options, "image-ref")
+      let outPath = try nonEmptyOption(options, "out")
+      let prepareDirOption = try nonEmptyOption(options, "prepare")
+      let diskImagePath = try nonEmptyOption(options, "disk-image")
+      let prepareDir =
+        prepareDirOption
+        ?? diskImagePath.map { URL(fileURLWithPath: $0).deletingLastPathComponent().path }
+      _ = try nonEmptyOption(options, "filesystem")
+      _ = try nonEmptyOption(options, "backend")
+      let allowUnpinned = try boolOption(options, "allow-unpinned-oci", default: false)
       let selectedSupport: AppleSiliconSupport?
-      if let supportValue = options["support"] {
+      if let supportValue = try nonEmptyOption(options, "support") {
         switch supportValue.lowercased() {
         case "aurora": selectedSupport = .aurora
         case "asahi": selectedSupport = .asahi
@@ -449,7 +512,7 @@
       } else {
         selectedSupport = nil
       }
-      let hasCatalogID = !(options["id"] ?? "").isEmpty
+      let hasCatalogID = idValue != nil
       if wantPlan {
         if hasCatalogID && ociURI != nil {
           throw UsageError("use either --id or --oci-uri, not both")
@@ -457,20 +520,35 @@
         if !hasCatalogID && ociURI == nil {
           throw UsageError("--plan 1 requires --id or --oci-uri")
         }
-        if ociURI != nil && options["image-ref"] != nil {
+        if ociURI != nil && imageRef != nil {
           throw UsageError("--image-ref requires --id")
         }
-        if ociURI == nil && (options["support"] != nil || options["backend"] != nil) {
-          throw UsageError("--support and --backend require --oci-uri")
+        if ociURI == nil
+          && (selectedSupport != nil || options["backend"] != nil
+            || options["allow-unpinned-oci"] != nil)
+        {
+          throw UsageError("--support, --backend and --allow-unpinned-oci require --oci-uri")
         }
-        if ociURI != nil && options["catalog"] != nil {
+        if ociURI != nil && catalogSource != nil {
           throw UsageError("--catalog cannot be combined with --oci-uri")
         }
-      } else if options["filesystem"] != nil || options["image-ref"] != nil
-        || options["oci-uri"] != nil || options["support"] != nil || options["backend"] != nil
+        if ociURI != nil && options["allow-unpinned-oci"] != nil && !allowUnpinned {
+          // boolean false is still valid but only allowed alongside --oci-uri
+        }
+      } else if options["filesystem"] != nil || imageRef != nil
+        || ociURI != nil || selectedSupport != nil || options["backend"] != nil
+        || options["allow-unpinned-oci"] != nil || prepareDirOption != nil
+        || diskImagePath != nil
       {
         throw UsageError(
-          "--filesystem, --image-ref, --oci-uri, --support and --backend require --plan 1")
+          "--filesystem, --image-ref, --oci-uri, --support, --backend, --allow-unpinned-oci, --prepare and --disk-image require --plan 1"
+        )
+      }
+      if hasCatalogID && (options["arch"] != nil || options["apple-silicon"] != nil) {
+        throw UsageError("--arch and --apple-silicon cannot be combined with --id")
+      }
+      if ociURI != nil && (options["arch"] != nil || options["apple-silicon"] != nil) {
+        throw UsageError("--arch and --apple-silicon cannot be combined with --oci-uri")
       }
 
       let encoder = JSONEncoder()
@@ -480,16 +558,22 @@
           ociReference: ociURI,
           rootFilesystem: options["filesystem"] ?? "ext4",
           backend: options["backend"] ?? "composefs",
-          appleSiliconSupport: selectedSupport)
+          appleSiliconSupport: selectedSupport,
+          allowUnpinnedOCI: allowUnpinned)
+        if let prepareDir {
+          try await prepareBootcImages(
+            plan: plan, directory: URL(fileURLWithPath: prepareDir),
+            diskImageURL: diskImagePath.map { URL(fileURLWithPath: $0) })
+        }
         let outputData = try encoder.encode(plan) + Data("\n".utf8)
-        if let outPath = options["out"] {
+        if let outPath {
           try writeFile(outputData, to: URL(fileURLWithPath: outPath))
         }
         return outputData
       }
 
       let catalog: BootablesCatalog
-      if let source = options["catalog"], !source.isEmpty {
+      if let source = catalogSource {
         if source.hasPrefix("http://") || source.hasPrefix("https://") {
           guard let url = URL(string: source) else {
             throw UsageError("invalid --catalog URL '\(source)'")
@@ -501,7 +585,8 @@
         } else if source.contains("://") {
           throw UsageError("--catalog URL must use https")
         } else {
-          let data = try Data(contentsOf: URL(fileURLWithPath: source))
+          let data = try readBoundedRegularFile(
+            path: source, maximum: BootablesCatalog.maximumBytes)
           catalog = try BootablesCatalog.decode(from: data)
         }
       } else {
@@ -509,14 +594,19 @@
       }
 
       let outputData: Data
-      if let id = options["id"] {
+      if let id = idValue {
         guard let entry = catalog.entry(id: id) else {
           throw ExecutionError(BootablesError.entryNotFound(id).description)
         }
         if wantPlan {
           let fs = options["filesystem"] ?? "ext4"
           let plan = try BootcInstallPlan.from(
-            entry: entry, rootFilesystem: fs, imageRefOverride: options["image-ref"])
+            entry: entry, rootFilesystem: fs, imageRefOverride: imageRef)
+          if let prepareDir {
+            try await prepareBootcImages(
+              plan: plan, directory: URL(fileURLWithPath: prepareDir),
+              diskImageURL: diskImagePath.map { URL(fileURLWithPath: $0) })
+          }
           outputData = try encoder.encode(plan) + Data("\n".utf8)
         } else {
           outputData = try encoder.encode(entry) + Data("\n".utf8)
@@ -528,10 +618,48 @@
         outputData = try encoder.encode(filtered) + Data("\n".utf8)
       }
 
-      if let outPath = options["out"] {
+      if let outPath {
         try writeFile(outputData, to: URL(fileURLWithPath: outPath))
       }
       return outputData
+    }
+
+    private static func prepareBootcImages(
+      plan: BootcInstallPlan, directory: URL, diskImageURL: URL? = nil
+    ) async throws {
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      let client = BootcOCIClient(verifyDigests: true)
+      let rootfs = try await client.fetchRootfs(
+        reference: plan.targetImageRef,
+        workingDirectory: directory)
+      defer { rootfs.cleanup() }
+      let builder = BootcImageBuilder()
+      let images = try builder.prepare(
+        plan: plan, rootfs: rootfs, outputDirectory: directory,
+        log: { message in FileHandle.standardError.write(Data("[bootc] \(message)\n".utf8)) })
+      let espDirectory = directory.appendingPathComponent("esp", isDirectory: true)
+      for (name, data) in images.espFiles {
+        let destination = espDirectory.appendingPathComponent(name)
+        try FileManager.default.createDirectory(
+          at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: destination, options: .atomic)
+      }
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
+      let metadata = try encoder.encode(images)
+      try metadata.write(to: directory.appendingPathComponent("images.json"), options: .atomic)
+      let planData = try encoder.encode(plan)
+      try planData.write(to: directory.appendingPathComponent("plan.json"), options: .atomic)
+      if let diskImageURL {
+        let log: @Sendable (String) -> Void = { message in
+          FileHandle.standardError.write(Data("[bootc] \(message)\n".utf8))
+        }
+        let disk = try BootcDiskImageBuilder().build(
+          images: images, outputURL: diskImageURL, log: log)
+        let diskData = try encoder.encode(disk)
+        try diskData.write(
+          to: directory.appendingPathComponent("disk.json"), options: .atomic)
+      }
     }
   }
 
