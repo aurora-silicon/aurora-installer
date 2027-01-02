@@ -661,6 +661,165 @@
       XCTAssertTrue(try importedEntries(in: fixture.destination).isEmpty)
     }
 
+    func testPrepareDeferredPayloadImportsStagedPartsAndReopensBeforeAndAfterPromotion() throws {
+      let part0 = Data("part-zero-".utf8)
+      let part1 = Data("part-one!!".utf8)
+      let fullPayload = part0 + part1
+      let fixture = try makeDeferredFixture(
+        part0: part0, part1: part1, stagedPart0Bytes: part0)
+      defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+      let importer = EngineHandoffPackageImporter()
+      let sourceHandle = try openDirectory(fixture.source)
+      let imported = try importer.prepare(from: sourceHandle, in: fixture.destination)
+      let deferred = try XCTUnwrap(imported.deferredPayload)
+      XCTAssertEqual(deferred.expectedDigest, digest(fullPayload))
+      XCTAssertEqual(deferred.expectedSizeBytes, UInt64(fullPayload.count))
+      XCTAssertEqual(deferred.parts.count, 2)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: imported.payloadURL.path))
+
+      let stagingDirectoryName = ImportedEngineHandoffPackage.deferredPayloadStagingDirectoryName
+      let stagedPartsDirectory = imported.packageURL.appendingPathComponent(
+        stagingDirectoryName, isDirectory: true)
+      let stagedPart0 = stagedPartsDirectory.appendingPathComponent("aurora.img.zst.part00")
+      XCTAssertEqual(try Data(contentsOf: stagedPart0), part0)
+      XCTAssertEqual(try mode(stagedPart0), 0o400)
+
+      let reopenedBefore = try importer.reopenRetained(
+        named: imported.packageURL.lastPathComponent, in: fixture.destination)
+      XCTAssertEqual(reopenedBefore.deferredPayload, deferred)
+
+      try writePrivate(fullPayload, to: imported.payloadURL)
+      let reopenedAfter = try importer.reopenRetained(
+        named: imported.packageURL.lastPathComponent, in: fixture.destination)
+      XCTAssertNil(reopenedAfter.deferredPayload)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: stagedPartsDirectory.path))
+    }
+
+    func testPrepareDeferredPayloadRejectsTamperedPartNonHTTPSAndReinstall() throws {
+      let part0 = Data("part-zero-".utf8)
+      let part1 = Data("part-one!!".utf8)
+
+      let tampered = try makeDeferredFixture(
+        part0: part0, part1: part1, stagedPart0Bytes: Data("tampered!!".utf8))
+      defer { try? FileManager.default.removeItem(at: tampered.root) }
+      XCTAssertThrowsError(
+        try EngineHandoffPackageImporter().prepare(
+          from: try openDirectory(tampered.source), in: tampered.destination)
+      ) { error in
+        XCTAssertEqual(error as? EngineHandoffImportError, .digestMismatch("payload-part"))
+      }
+      XCTAssertTrue(try importedEntries(in: tampered.destination).isEmpty)
+
+      let insecure = try makeDeferredFixture(
+        part0: part0, part1: part1, stagedPart0Bytes: nil,
+        sourceScheme: "http")
+      defer { try? FileManager.default.removeItem(at: insecure.root) }
+      XCTAssertThrowsError(
+        try EngineHandoffPackageImporter().prepare(
+          from: try openDirectory(insecure.source), in: insecure.destination)
+      ) { error in
+        XCTAssertEqual(error as? EngineHandoffImportError, .invalidManifest)
+      }
+
+      let reinstall = try makeDeferredFixture(
+        part0: part0, part1: part1, stagedPart0Bytes: nil, reinstall: true)
+      defer { try? FileManager.default.removeItem(at: reinstall.root) }
+      XCTAssertThrowsError(
+        try EngineHandoffPackageImporter().prepare(
+          from: try openDirectory(reinstall.source), in: reinstall.destination)
+      ) { error in
+        XCTAssertEqual(error as? EngineHandoffImportError, .bindingMismatch)
+      }
+    }
+
+    private func makeDeferredFixture(
+      part0: Data,
+      part1: Data,
+      stagedPart0Bytes: Data?,
+      sourceScheme: String = "https",
+      reinstall: Bool = false
+    ) throws -> ImportFixture {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "aurora-helper-deferred-\(UUID().uuidString.lowercased())",
+        isDirectory: true
+      )
+      let source = root.appendingPathComponent("source", isDirectory: true)
+      let destination = root.appendingPathComponent("destination", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: source, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      try FileManager.default.createDirectory(
+        at: destination, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+
+      let metadata = Data("metadata".utf8)
+      let payload = part0 + part1
+      let decoder = Data("decoder".utf8)
+      let metadataURL = source.appendingPathComponent("installer-data.json")
+      try writePrivate(metadata, to: metadataURL)
+      try writePrivate(decoder, to: source.appendingPathComponent(RestoreImageHelper.fileName))
+
+      var stagedNames: [String] = []
+      if let stagedPart0Bytes {
+        let partsDir = source.appendingPathComponent("parts", isDirectory: true)
+        try FileManager.default.createDirectory(
+          at: partsDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try writePrivate(
+          stagedPart0Bytes, to: partsDir.appendingPathComponent("aurora.img.zst.part00"))
+        stagedNames.append("aurora.img.zst.part00")
+      }
+
+      let bindingDigest = digest(Data("binding".utf8))
+      let engineDigest = NativeExecutionIdentity.digest
+      let metadataDigest = digest(metadata)
+      let payloadDigest = digest(payload)
+      let layoutDigest = digest(Data("layout".utf8))
+      let candidateKind = reinstall ? "reinstall" : "free"
+      let operation = reinstall ? ImportedInstallationIntent.reinstallOperation : "install"
+      let humanSteps =
+        reinstall ? "authenticateMachineOwner" : "enterOneTrueRecovery,authenticateMachineOwner"
+      let planDigest = lengthPrefixedDigest([
+        "apple,j314s", "disk0", layoutDigest, candidateKind, "disk0s3",
+        "2000", "1000", NativeExecutionIdentity.version, engineDigest, metadataDigest,
+        payloadDigest, humanSteps,
+      ])
+      let stagedJSON = stagedNames.map { "\"\($0)\"" }.joined(separator: ",")
+      let baseURL = "\(sourceScheme)://downloads.aurorasilicon.org/releases/aurora.img.zst"
+      let payloadSource = """
+        {"source_url":"\(baseURL)","parts":[{"source_url":"\(baseURL).part00","file_name":"aurora.img.zst.part00","digest":"\(digest(part0))","size_bytes":\(part0.count)},{"source_url":"\(baseURL).part01","file_name":"aurora.img.zst.part01","digest":"\(digest(part1))","size_bytes":\(part1.count)}],"staged_parts":[\(stagedJSON)]}
+        """
+      let manifest = Data(
+        """
+        {"format":2,"binding_digest":"\(bindingDigest)","request_file":"request.json","identity_file":"identity.json","metadata":{"file_name":"installer-data.json","digest":"\(metadataDigest)","size_bytes":\(metadata.count)},"payload":{"file_name":"aurora.img.zst","digest":"\(payloadDigest)","size_bytes":\(payload.count)},"restore_image":{"file_name":"\(RestoreImageHelper.fileName)","digest":"\(digest(decoder))","size_bytes":\(decoder.count)},"payload_source":\(payloadSource)}
+        """.utf8
+      )
+      let humanStepsJSON =
+        reinstall
+        ? "[\"authenticateMachineOwner\"]"
+        : "[\"enterOneTrueRecovery\",\"authenticateMachineOwner\"]"
+      let request = Data(
+        """
+        {"format":1,"operation":"\(operation)","plan_digest":"\(planDigest)","device_identifier":"apple,j314s","store_identifier":"disk0","layout_digest":"\(layoutDigest)","candidate_kind":"\(candidateKind)","source_identifier":"disk0s3","offset_bytes":2000,"length_bytes":1000,"engine_version":"\(NativeExecutionIdentity.version)","required_human_steps":\(humanStepsJSON)}
+        """.utf8
+      )
+      let identity = Data(
+        """
+        {"format":1,"binding_digest":"\(bindingDigest)","trust_root_fingerprint":"\(digest(Data("root".utf8)))","catalog_sequence":40,"catalog_payload_digest":"\(digest(Data("catalog".utf8)))","plan_digest":"\(planDigest)","engine_digest":"\(engineDigest)","metadata_digest":"\(metadataDigest)","payload_digest":"\(payloadDigest)"}
+        """.utf8
+      )
+      try writePrivate(manifest, to: source.appendingPathComponent("manifest.json"))
+      try writePrivate(request, to: source.appendingPathComponent("request.json"))
+      try writePrivate(identity, to: source.appendingPathComponent("identity.json"))
+      return ImportFixture(
+        root: root,
+        source: source,
+        destination: destination,
+        metadataURL: metadataURL,
+        requestURL: source.appendingPathComponent("request.json"),
+        metadata: metadata,
+        payload: payload
+      )
+    }
+
     private func makeFixture(
       extraManifestField: Bool = false,
       corruptPayload: Bool = false,

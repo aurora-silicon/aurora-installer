@@ -53,23 +53,22 @@ jobs:
             include/dt-bindings
         name: Checkout linux
 
-      # Keep Stage 1 at v1.0.0b21. Use v1.0.0b21.1 for ESP Stage 2.
+      # Align ESP Stage 2 with Stage 1 at Aura v1.0.0b23.
       - uses: actions/checkout@v5
         with:
           repository: aurora-silicon/aura
           persist-credentials: false
-          ref: 500e51112c01454e4842da76c251c574373563da
+          ref: 11f47bfdc777da4dbbc44524ffe83883099c4c5e
           path: aura-stage2
         name: Checkout Aura ESP Stage 2
 
-      # Aurora U-Boot 2026.07-g1a09488a581d with Apple MTP keyboard handoff.
-      # It loads the kernel into the CTXR window on M4 and later, a zboot kernel
-      # included (it decompresses the inner Image into the window).
+      # Aurora U-Boot 2026.07-g2b7cca5bb0c8 with capability-based MTP keyboard handoff
+      # (admitting SID 0 retained MTP on T8132/T8142) and direct GRUB CTXR window support.
       - uses: actions/checkout@v5
         with:
           repository: aurora-silicon/u-boot
           persist-credentials: false
-          ref: 1a09488a581da791e2acb853dc8934cf9394049d
+          ref: 2b7cca5bb0c88cfc0a2c5a6da91d593c88521a82
           path: u-boot
         name: Checkout u-boot
 

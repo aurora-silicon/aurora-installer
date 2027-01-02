@@ -16,17 +16,23 @@
     private static let sectorSizeOffset = 0x90
     private static let nodeSizeOffset = 0x94
     private static let csumTypeOffset = 0xC4
+    /// `dev_item.uuid`: this device's own UUID, which blkid reports as
+    /// UUID_SUB. Every member of one filesystem has its own.
+    private static let deviceUUIDOffset = 0x10B
 
     let fsid: String
     let numDevices: UInt64
     let csumType: UInt16
+    /// Nil only for a value made in code rather than parsed.
+    let deviceUUID: String?
 
     var isMultiDevice: Bool { numDevices > 1 }
 
-    init(fsid: String, numDevices: UInt64, csumType: UInt16 = 0) {
+    init(fsid: String, numDevices: UInt64, csumType: UInt16 = 0, deviceUUID: String? = nil) {
       self.fsid = fsid.uppercased()
       self.numDevices = numDevices
       self.csumType = csumType
+      self.deviceUUID = deviceUUID?.uppercased()
     }
 
     /// Parses a 4 KiB primary Btrfs superblock (offset 0x10000), validating
@@ -56,18 +62,21 @@
       default:
         return nil
       }
-      let uuid = UUID(
-        uuid: (
-          bytes[Self.fsidOffset], bytes[Self.fsidOffset + 1], bytes[Self.fsidOffset + 2],
-          bytes[Self.fsidOffset + 3], bytes[Self.fsidOffset + 4], bytes[Self.fsidOffset + 5],
-          bytes[Self.fsidOffset + 6], bytes[Self.fsidOffset + 7], bytes[Self.fsidOffset + 8],
-          bytes[Self.fsidOffset + 9], bytes[Self.fsidOffset + 10], bytes[Self.fsidOffset + 11],
-          bytes[Self.fsidOffset + 12], bytes[Self.fsidOffset + 13], bytes[Self.fsidOffset + 14],
-          bytes[Self.fsidOffset + 15]
-        ))
-      self.fsid = uuid.uuidString
+      self.fsid = Self.uuid(bytes, at: Self.fsidOffset)
       self.numDevices = numDevices
       self.csumType = csumType
+      self.deviceUUID = Self.uuid(bytes, at: Self.deviceUUIDOffset)
+    }
+
+    /// Sixteen bytes in the order blkid prints them, upper case.
+    static func uuid(_ bytes: [UInt8], at offset: Int) -> String {
+      let b = Array(bytes[offset..<(offset + 16)])
+      return UUID(
+        uuid: (
+          b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+          b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+        )
+      ).uuidString
     }
 
     /// Reads the primary Btrfs superblock from `/dev/r<identifier>` read-only.

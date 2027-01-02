@@ -300,7 +300,8 @@
         case .existingInstall:
           guard case .existingInstallRefused = session.phase else { return XCTFail(scenario.title) }
           continue
-        case .partitions, .partitionsFreeAfterMacOS, .partitionsTwoMacOS, .partitionsNoRoom:
+        case .partitions, .partitionsFreeAfterMacOS, .partitionsTwoMacOS, .partitionsNoRoom,
+          .partitionsMovedStartupVolume:
           // Each option goes through the usual size screen and install, then
           // Recovery; Reset ends installed, with no Recovery step.
           guard case .partitions(_, let layout) = session.phase else {
@@ -489,11 +490,16 @@
 
     func testEmptyChannelsSwitchBackToNightlyAndLockedStates() async throws {
       // Locked menu states explain why changing channels is paused.
+      // The Choose page has no session yet and needs none.
+      XCTAssertNil(
+        PlainLanguage.channelMenuLockReason(
+          choosingSystem: true, removalNeedsReview: false, showsRemoval: false,
+          isSimulation: false, channelResolved: true, sessionCanChangeChannel: nil))
       XCTAssertEqual(
         PlainLanguage.channelMenuLockReason(
           choosingSystem: true, removalNeedsReview: false, showsRemoval: false,
-          isSimulation: false, channelResolved: true, sessionCanChangeChannel: nil),
-        "Choose a distribution first to pick a channel")
+          isSimulation: false, channelResolved: false, sessionCanChangeChannel: nil),
+        "Checking this Mac and available channels…")
       XCTAssertEqual(
         PlainLanguage.channelMenuLockReason(
           choosingSystem: false, removalNeedsReview: false, showsRemoval: true,

@@ -313,6 +313,12 @@
       }
       let current = try records(manifest: Self.json(manifest))
       XCTAssertEqual(NativeStage1Update.decide(candidate, records: current), .unchanged)
+      var pending = current.receipt
+      pending["stage1CleanupPending"] = true
+      let interrupted = NativeStage1UpdateRecords(
+        configuration: current.configuration, manifest: current.manifest, receipt: pending,
+        stage2Path: current.stage2Path)
+      XCTAssertEqual(NativeStage1Update.decide(candidate, records: interrupted), .update)
       // The same object recorded without the whole window was enrolled unpadded,
       // so a Reset refuses it: enroll it again, padded.
       for window: UInt64? in [nil, 4 << 20] {

@@ -49,13 +49,22 @@
             VStack(alignment: .leading, spacing: Space.l) {
               SpaceSplitCard(
                 plan: plan, targetName: targetName,
-                isBusy: screen == "allocation-checking",
                 pendingAllocationBytes: screen == "allocation-checking" ? 160_000_000_000 : nil,
                 onSizeChosen: { allocation = $0 },
                 opensSizePromptForPreview: screen == "allocation-editing")
               if screen == "prefetch" {
-                PrefetchStrip(state: .downloading(completed: 1_520_000_000, total: 4_280_000_000))
+                PrefetchStrip(
+                  state: .downloading(
+                    completed: 1_520_000_000, total: 4_280_000_000, metered: false))
               }
+            }
+          } note: {
+            if screen == "allocation-checking" {
+              HStack(spacing: Space.xs) {
+                NativeSpinner().controlSize(.small)
+                Text("Checking available space…")
+              }
+              .foregroundStyle(InstallerTheme.secondaryText)
             }
           } actions: {
             if screen == "allocation-checking" {
@@ -114,6 +123,13 @@
             phaseTitle: "Writing boot files…", stepIndex: 3, stepFractions: [1, 1, 1, 0, 0],
             stepLabels: PlainLanguage.installSteps,
             feed: [], degraded: false, startedAt: Date().addingTimeInterval(-83)))
+      case "install-resize":
+        InstallPanel(
+          progress: InstallProgressDisplay(
+            phaseTitle: "Preparing disk space…", stepIndex: 2, stepFractions: [1, 1, 0, 0, 0],
+            stepLabels: PlainLanguage.installSteps,
+            feed: [], degraded: false, startedAt: Date().addingTimeInterval(-41),
+            statusDetail: "Shrinking macOS container (12%)…", makingRoomStartedAt: Date()))
       default:
         ContentUnavailableView("Unknown visual preview", systemImage: "questionmark")
       }

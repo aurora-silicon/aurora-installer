@@ -204,6 +204,23 @@ class CameraExtractionTests(unittest.TestCase):
             self.assertEqual(set(files), {'apple/ispane-j616s.afpp'})
             self.assertEqual(files['apple/ispane-j616s.afpp'].data, b'valid-ispane')
 
+    def test_isp_ane_ignores_appledouble_and_ds_store_silently(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            afpp_root = root / 'isp' / 'afpp'
+            (afpp_root / '._j616s').mkdir(parents=True)
+            (afpp_root / '._j616s' / 'ispane.afpp').write_bytes(b'sidecar')
+            (afpp_root / '.DS_Store').write_bytes(b'finder')
+            good = afpp_root / 'j616s' / 'ispane.afpp'
+            good.parent.mkdir(parents=True)
+            good.write_bytes(b'valid-ispane')
+
+            with self.assertLogs("asahi_firmware.isp", "WARNING") as logs:
+                files = dict(ISPFWCollection(root).files())
+            self.assertFalse(any("isp-ane:" in line for line in logs.output), logs.output)
+            self.assertEqual(set(files), {'apple/ispane-j616s.afpp'})
+            self.assertEqual(files['apple/ispane-j616s.afpp'].data, b'valid-ispane')
+
 
 if __name__ == '__main__':
     unittest.main()

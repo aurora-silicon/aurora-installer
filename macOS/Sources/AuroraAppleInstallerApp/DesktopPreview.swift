@@ -7,31 +7,54 @@ import SwiftUI
 /// Aurora Installer), else its drawn illustration.
 struct DesktopPreview: View {
   let desktop: DesktopDescriptor
+  /// Fixed aspect ratio for uniform desktop-chooser tiles. Pass `nil` to
+  /// preserve the screenshot's native aspect ratio without cropping.
+  var aspectRatio: CGFloat? = 1.6
+  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
-    Group {
-      if let name = desktop.screenshot {
-        screenshot(name)
-      } else {
-        IllustratedDesktop(illustration: desktop.illustration)
-      }
+    if let aspectRatio {
+      content
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .aspectRatio(aspectRatio, contentMode: .fit)
+        .background(Color(white: 0.08))
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    } else {
+      content
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .aspectRatio(1.6, contentMode: .fit)
-    .background(Color(white: 0.08))
-    .allowsHitTesting(false)
-    .accessibilityHidden(true)
+  }
+
+  @ViewBuilder
+  private var content: some View {
+    if let name = desktop.screenshot {
+      screenshot(name)
+    } else {
+      IllustratedDesktop(illustration: desktop.illustration)
+    }
   }
 
   @ViewBuilder
   private func screenshot(_ name: String) -> some View {
-    if let url = InstallerResources.png(name),
+    let resolved =
+      colorScheme == .dark && InstallerResources.png(name + "-dark") != nil
+      ? name + "-dark" : name
+    if let url = InstallerResources.png(resolved),
       let image = NSImage(contentsOf: url)
     {
-      GeometryReader { geometry in
-        Image(nsImage: image).resizable().interpolation(.high).scaledToFill()
-          .frame(width: geometry.size.width, height: geometry.size.height)
-          .clipped()
+      if aspectRatio != nil {
+        GeometryReader { geometry in
+          Image(nsImage: image).resizable().interpolation(.high).scaledToFill()
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .clipped()
+        }
+      } else {
+        Image(nsImage: image)
+          .resizable()
+          .interpolation(.high)
+          .scaledToFit()
       }
     } else {
       IllustratedDesktop(illustration: desktop.illustration)
