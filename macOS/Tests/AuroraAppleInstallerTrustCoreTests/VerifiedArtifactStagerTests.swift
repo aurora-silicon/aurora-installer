@@ -98,12 +98,22 @@ final class VerifiedArtifactStagerTests: XCTestCase {
     let saved = archive.appendingPathComponent(String(artifact.expectedDigest.dropFirst(7)))
       .appendingPathComponent(artifact.fileName)
     try FileManager.default.createDirectory(
-      at: saved.deletingLastPathComponent(), withIntermediateDirectories: true)
+      at: saved.deletingLastPathComponent(), withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700])
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: archive.path)
     try data.write(to: saved)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: saved.path)
     let downloader = FixtureArtifactDownloader(data: data)
     let stager = VerifiedArtifactStager(downloader: downloader, retainedImageDirectory: archive)
 
+    #if DEBUG
+      let expected = ProcessInfo.processInfo.environment["AURORA_DEVELOPER_BUILD"] == "1"
+        && ProcessInfo.processInfo.environment["AURORA_KEEP_IMAGES"] == "1"
+    #else
+      let expected = false
+    #endif
     #if AURORA_KEEP_IMAGES
+      XCTAssertTrue(expected)
       XCTAssertFalse(stager.requiresNetwork(for: artifact))
       let result = try await stager.stage(
         artifact, in: root.appendingPathComponent("staging"), allowNetworkDownload: false)
@@ -111,6 +121,7 @@ final class VerifiedArtifactStagerTests: XCTestCase {
       let downloads = await downloader.downloadCount
       XCTAssertEqual(downloads, 0)
     #else
+      XCTAssertFalse(expected)
       XCTAssertTrue(stager.requiresNetwork(for: artifact))
       let result = try await stager.stage(artifact, in: root.appendingPathComponent("staging"))
       let downloads = await downloader.downloadCount
@@ -130,8 +141,11 @@ final class VerifiedArtifactStagerTests: XCTestCase {
       let saved = archive.appendingPathComponent(String(artifact.expectedDigest.dropFirst(7)))
         .appendingPathComponent(artifact.fileName)
       try FileManager.default.createDirectory(
-        at: saved.deletingLastPathComponent(), withIntermediateDirectories: true)
+        at: saved.deletingLastPathComponent(), withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700])
+      try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: archive.path)
       try data.write(to: saved)
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: saved.path)
       let downloader = FixtureArtifactDownloader(data: data)
       let stager = VerifiedArtifactStager(downloader: downloader, retainedImageDirectory: archive)
       XCTAssertFalse(stager.requiresNetwork(for: artifact))
@@ -170,9 +184,12 @@ final class VerifiedArtifactStagerTests: XCTestCase {
       let saved = archive.appendingPathComponent(String(artifact.expectedDigest.dropFirst(7)))
         .appendingPathComponent(artifact.fileName)
       try FileManager.default.createDirectory(
-        at: saved.deletingLastPathComponent(), withIntermediateDirectories: true)
+        at: saved.deletingLastPathComponent(), withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700])
+      try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: archive.path)
       let damaged = Data(repeating: 0, count: data.count)
       try damaged.write(to: saved)
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: saved.path)
       let downloader = FixtureArtifactDownloader(data: Data(repeating: 1, count: data.count))
       let stager = VerifiedArtifactStager(downloader: downloader, retainedImageDirectory: archive)
       let staging = root.appendingPathComponent("staging")
@@ -195,7 +212,8 @@ final class VerifiedArtifactStagerTests: XCTestCase {
       let saved = archive.appendingPathComponent(String(artifact.expectedDigest.dropFirst(7)))
         .appendingPathComponent(artifact.fileName)
       // A directory at the digest-addressed filename cannot be replaced with a file.
-      try FileManager.default.createDirectory(at: saved, withIntermediateDirectories: true)
+      try FileManager.default.createDirectory(at: saved, withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700])
       let downloader = FixtureArtifactDownloader(data: data)
       let stager = VerifiedArtifactStager(downloader: downloader, retainedImageDirectory: archive)
       let result = try await stager.stage(artifact, in: root.appendingPathComponent("staging"))
@@ -203,6 +221,40 @@ final class VerifiedArtifactStagerTests: XCTestCase {
       XCTAssertEqual(try saved.resourceValues(forKeys: [.isDirectoryKey]).isDirectory, true)
       let downloads = await downloader.downloadCount
       XCTAssertEqual(downloads, 1)
+    }
+
+    func testRetainedImageRejectsNonPrivateArchiveDirectory() async throws {
+      let data = Data("verified retained payload".utf8)
+      let artifact = try descriptor(data: data)
+      let root = temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let archive = root.appendingPathComponent("archive", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: archive, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: archive.path)
+      let downloader = FixtureArtifactDownloader(data: data)
+      let stager = VerifiedArtifactStager(downloader: downloader, retainedImageDirectory: archive)
+      XCTAssertTrue(stager.requiresNetwork(for: artifact))
+      let result = try await stager.stage(artifact, in: root.appendingPathComponent("staging"))
+      XCTAssertEqual(try Data(contentsOf: result.fileURL), data)
+      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: archive.path), [])
+    }
+
+    func testRetainedImageRejectsNonPrivateAncestor() async throws {
+      let data = Data("verified retained payload".utf8)
+      let artifact = try descriptor(data: data)
+      let root = temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let parent = root.appendingPathComponent("parent", isDirectory: true)
+      let archive = parent.appendingPathComponent("archive", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: archive, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      try FileManager.default.setAttributes([.posixPermissions: 0o770], ofItemAtPath: parent.path)
+      let downloader = FixtureArtifactDownloader(data: data)
+      let stager = VerifiedArtifactStager(downloader: downloader, retainedImageDirectory: archive)
+      let result = try await stager.stage(artifact, in: root.appendingPathComponent("staging"))
+      XCTAssertEqual(try Data(contentsOf: result.fileURL), data)
+      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: archive.path), [])
     }
   #endif
 

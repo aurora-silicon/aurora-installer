@@ -44,3 +44,27 @@ grep -Fq "build-developer-pkg.sh" "$work/err" || fail "developer build still nee
 check_guidance AURORA_APP_SIGNING_IDENTITY=Local AURORA_TEAM_ID=ABCDEFGHIJ
 ! grep -Fq "build-developer-pkg.sh" "$work/err" || fail "named identity advised to install developer package"
 pass "source builds explain missing profiles and ad-hoc helper requirements independently"
+
+# The experimental switches must never reach a distribution build. Stop before
+# any compilation, signing or output creation, including sealed developer builds
+# paired with a distribution identity.
+for flag in AURORA_CUSTOM_CAPACITY_POLICY AURORA_COMPACT_STUB AURORA_KEEP_IMAGES; do
+  for mode in stock distribution; do
+    args=("$flag=1")
+    if [[ $mode == distribution ]]; then
+      args+=(AURORA_DEVELOPER_BUILD=1 AURORA_APP_SIGNING_IDENTITY=Local)
+    fi
+    if env -i PATH="$work/bin:$PATH" "${args[@]}" bash "$ROOT/Packaging/build-app.sh" \
+      "$release" "$work/output" > "$work/out" 2> "$work/err"; then
+      fail "experimental feature accepted in $mode build"
+    fi
+    if [[ $mode == stock ]]; then
+      grep -Fq "$flag requires a sealed developer build" "$work/err" || fail "missing developer guard"
+    else
+      grep -Fq "$flag is not allowed in signed distribution builds" "$work/err" || fail "missing distribution guard"
+    fi
+    [[ ! -e $work/output ]] || fail "denied build created an app"
+  done
+  check_guidance AURORA_DEVELOPER_BUILD=1 "$flag=1"
+done
+pass "experimental installer policies require an ad-hoc developer build"

@@ -34,17 +34,17 @@ let playgroundSettings: [SwiftSetting] =
 let customCapacitySettings: [SwiftSetting] =
   ProcessInfo.processInfo.environment["AURORA_DEVELOPER_BUILD"] == "1"
     && ProcessInfo.processInfo.environment["AURORA_CUSTOM_CAPACITY_POLICY"] == "1"
-  ? [.define("AURORA_CUSTOM_CAPACITY_POLICY")] : []
+  ? [.define("AURORA_CUSTOM_CAPACITY_POLICY", .when(configuration: .debug))] : []
 
 let compactStubSettings: [SwiftSetting] =
   ProcessInfo.processInfo.environment["AURORA_DEVELOPER_BUILD"] == "1"
     && ProcessInfo.processInfo.environment["AURORA_COMPACT_STUB"] == "1"
-  ? [.define("AURORA_COMPACT_STUB")] : []
+  ? [.define("AURORA_COMPACT_STUB", .when(configuration: .debug))] : []
 
 let archiveSettings: [SwiftSetting] =
   ProcessInfo.processInfo.environment["AURORA_DEVELOPER_BUILD"] == "1"
     && ProcessInfo.processInfo.environment["AURORA_KEEP_IMAGES"] == "1"
-  ? [.define("AURORA_KEEP_IMAGES")] : []
+  ? [.define("AURORA_KEEP_IMAGES", .when(configuration: .debug))] : []
 
 let package = Package(
   name: "AuroraAppleInstallerTrustCore",
@@ -155,7 +155,7 @@ let package = Package(
         "RecoveryAccountCore",
       ],
       path: "Sources/AuroraAppleInstallerApp",
-      swiftSettings: flavourSettings + playgroundSettings + compactStubSettings
+      swiftSettings: flavourSettings + playgroundSettings
     ),
     .executableTarget(
       name: "AuroraAppleInstallerHelper",
@@ -175,6 +175,7 @@ let package = Package(
       path: "Tests/AuroraAppleInstallerTrustCoreTests",
       resources: [.copy("Fixtures")],
       swiftSettings: localPayloadTestSettings + customCapacitySettings + archiveSettings
+        + compactStubSettings
     ),
     .testTarget(
       name: "AuroraInstallerLifecycleTests",

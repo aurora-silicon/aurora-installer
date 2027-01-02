@@ -282,11 +282,12 @@ public struct VerifiedArtifactStager: Sendable {
       Bundle.main.object(forInfoDictionaryKey: "AuroraOfflineBundle") as? Bool == true
     localPayloadDirectory = InstallerLocalPayloadPolicy.directory()
     #if AURORA_KEEP_IMAGES
-      let home =
+      // Retention belongs to the unprivileged UI, not the privileged helper.
+      retainedImageDirectory =
         geteuid() == 0
-        ? URL(fileURLWithPath: "/var/root") : FileManager.default.homeDirectoryForCurrentUser
-      retainedImageDirectory = home.appendingPathComponent(
-        "Downloads/Aurora-Images", isDirectory: true)
+        ? nil
+        : FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+          "Library/Caches/AuroraInstaller-RetainedImages", isDirectory: true)
     #else
       retainedImageDirectory = nil
     #endif
@@ -332,23 +333,69 @@ public struct VerifiedArtifactStager: Sendable {
       && bundledSource(for: artifact) == nil
   }
 
-  // Keep a separate, digest-addressed archive beyond the staging directory's lifetime.
-  private func archiveURL(for artifact: PinnedInstallerArtifact) -> URL? {
+  // Keep an optional, private, digest-addressed archive. Validate both
+  // descriptor components again at the filesystem boundary.
+  private func archiveURL(for artifact: PinnedInstallerArtifact, create: Bool = false) -> URL? {
     guard artifact.role == "payload", !requiresBundledArtifacts,
-      let directory = retainedImageDirectory
+      let directory = retainedImageDirectory,
+      let digest = SHA256Digest(rawValue: artifact.expectedDigest),
+      PinnedInstallerArtifact.isSafeFileName(artifact.fileName)
     else { return nil }
-    return
-      directory
-      .appendingPathComponent(String(artifact.expectedDigest.dropFirst(7)), isDirectory: true)
-      .appendingPathComponent(artifact.fileName)
+    do {
+      let root = try checkedArchiveDirectory(directory, create: create)
+      let parent = try checkedArchiveDirectory(
+        root.appendingPathComponent(digest.hexadecimal, isDirectory: true), create: create)
+      return parent.appendingPathComponent(artifact.fileName)
+    } catch {
+      return nil
+    }
+  }
+
+  // Walk absolute components without resolving arbitrary symlinks. The only
+  // aliases permitted are macOS's fixed /var and /tmp names. No ancestor may
+  // be writable by another user; cache and digest directories are owner-only.
+  private func checkedArchiveDirectory(_ directory: URL, create: Bool) throws -> URL {
+    var components = directory.pathComponents
+    guard directory.isFileURL, components.first == "/" else {
+      throw ArtifactStageError.unsafeStagingDirectory
+    }
+    components.removeFirst()
+    if components.first == "var" || components.first == "tmp" {
+      components.insert("private", at: 0)
+    }
+    guard !components.isEmpty else { throw ArtifactStageError.unsafeStagingDirectory }
+    var current = URL(fileURLWithPath: "/", isDirectory: true)
+    for (index, component) in components.enumerated() {
+      guard PinnedInstallerArtifact.isSafeFileName(component) else {
+        throw ArtifactStageError.unsafeStagingDirectory
+      }
+      current.appendPathComponent(component, isDirectory: true)
+      var info = stat()
+      if lstat(current.path, &info) != 0 {
+        guard errno == ENOENT, create, mkdir(current.path, 0o700) == 0,
+          lstat(current.path, &info) == 0
+        else { throw ArtifactStageError.unsafeStagingDirectory }
+      }
+      let leaf = index == components.count - 1
+      guard (info.st_mode & S_IFMT) == S_IFDIR,
+        info.st_uid == geteuid() || (!leaf && info.st_uid == 0),
+        info.st_mode & (leaf ? 0o077 : 0o022) == 0
+      else { throw ArtifactStageError.unsafeStagingDirectory }
+    }
+    return current
+  }
+
+  private func isPrivateRetainedFile(_ file: URL) -> Bool {
+    var info = stat()
+    return lstat(file.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+      && info.st_uid == geteuid() && info.st_mode & 0o077 == 0 && info.st_nlink == 1
   }
 
   private func retainVerifiedImage(_ staged: StagedInstallerArtifact) throws {
-    guard let target = archiveURL(for: staged.artifact) else { return }
-    if matches(staged.artifact, at: target) { return }
+    guard let target = archiveURL(for: staged.artifact, create: true) else { return }
+    if isPrivateRetainedFile(target), matches(staged.artifact, at: target) { return }
     let manager = FileManager.default
     let parent = target.deletingLastPathComponent()
-    try ensureSafeDirectory(parent, fileManager: manager)
     let temporary = parent.appendingPathComponent(UUID().uuidString + ".partial")
     defer { try? manager.removeItem(at: temporary) }
     try manager.copyItem(at: staged.fileURL, to: temporary)
@@ -366,7 +413,9 @@ public struct VerifiedArtifactStager: Sendable {
   private func localSource(for artifact: PinnedInstallerArtifact) -> URL? {
     // The retained image is an optional cache, unlike an explicitly supplied
     // local or offline artifact. Ignore damaged bytes before network admission.
-    if let saved = archiveURL(for: artifact), matches(artifact, at: saved) {
+    if let saved = archiveURL(for: artifact), isPrivateRetainedFile(saved),
+      matches(artifact, at: saved)
+    {
       return saved
     }
 
