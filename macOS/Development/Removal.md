@@ -32,17 +32,23 @@ resizeContainer and UUID device addressing. No force-delete fallback is used.
 
 The root-owned helper directory contains `removal-<ticket UUID>.json`. The plan
 and next phase are written atomically, and the file and containing directory are
-synchronized before each mutation. A journal not marked `complete` prevents new
-installation/removal requests, including after a helper restart. Never delete or
+synchronized before each mutation. A journal not marked `complete` or `stopped`
+prevents new installation/removal requests, including after a helper restart.
+
+When a step fails while the helper runs, the tool has exited, so the helper scans
+the disk again. If the disk is exactly the reviewed layout minus what was already
+removed, it moves aside the install journals of the removed extent and marks the
+journal `stopped`: a fresh review plans what is left. This also covers a resize
+that macOS refused, which leaves the space unallocated. Any other layout, a scan
+that fails, a power loss or a helper crash keeps the block. Never delete or
 mark that journal complete merely to bypass the block: reconcile its approved
-UUIDs with the actual disk layout first. A failed resize can leave all Aurora
-partitions removed with the space still unallocated. Do not replay deletion.
+UUIDs with the actual disk layout first. Do not replay deletion.
 
 Connection loss locks the app's further disk actions; it does not claim that the
 helper stopped or that no writes occurred. A successful removal refreshes the
 installer's inspection so an old installation plan cannot be reused.
 
-Install journals are named by the plan's binding digest, and removal restores the layout that plan was made from. A successful removal therefore moves `execution-journals` to `retired-execution-journals/<removal ticket>` in the helper directory; otherwise a reinstall at the same size would find its earlier journal complete and report success without writing anything. A failed removal keeps them in place.
+Install journals are named by the plan's binding digest, and removal restores the layout that plan was made from. A successful removal therefore moves `execution-journals` to `retired-execution-journals/<removal ticket>` in the helper directory; otherwise a reinstall at the same size would find its earlier journal complete and report success without writing anything. A removal that stopped after a deletion moves aside only those of the removed extent; any other failed removal keeps them in place.
 
 ## Verification and simulator
 
