@@ -44,6 +44,7 @@ import plistlib
 import stat
 import struct
 import sys
+import weakref
 import zipfile
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -117,6 +118,9 @@ class Image:
         self.apfs, self.url, self.build = apfs, url, build
         self.path = path
         self.fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        # The raw descriptor is independent of the ZIP reader's stream.
+        # Register cleanup before parsing so a failed constructor also closes it.
+        self._source_finalizer = weakref.finalize(self, os.close, self.fd)
         self.size = os.fstat(self.fd).st_size
         self.zip = zipfile.ZipFile(path)
         manifest = plistlib.loads(self.zip.read("BuildManifest.plist"))
