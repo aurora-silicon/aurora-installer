@@ -331,7 +331,12 @@
       throws
     {
       let facts = try facts()
-      let data = try NativeInstallationMetadata.authenticatedData(metadata)
+      let data: Data
+      do {
+        data = try NativeInstallationMetadata.authenticatedData(metadata)
+      } catch NativeInspectionError.metadataChanged {
+        throw InstallerPlanPreparationError.metadataChanged
+      }
       guard
         let firmware = try? NativeFirmwareSelection.choose(
           deviceIdentifier: deviceIdentifier, facts: facts,
@@ -360,6 +365,8 @@
           deviceIdentifier: deviceIdentifier, facts: facts,
           metadata: NativeInstallationMetadata.authenticated(metadata),
           policy: NativeInspectionPolicy.sealed(), stubOverride: stubOverride)
+      } catch NativeInspectionError.metadataChanged {
+        throw InstallerPlanPreparationError.metadataChanged
       } catch NativeFirmwareSelectionError.stubOverride(let refusal) {
         throw InstallerPlanPreparationError.stubOverrideRefused(refusal.message)
       } catch NativeFirmwareSelectionError.macOSUpdateRequired(let version) {

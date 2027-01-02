@@ -183,7 +183,8 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN=1; shift ;;
     --lab-autofill) LAB_AUTOFILL=1; shift ;;
     -h|--help)
-      echo "usage: aurora-stage1-enrol.sh --volume VOL --object OBJ [--esp-job FILE | --owner USER] [--group VGID] [--bputil -nc] [--raw] [--compress] [--restore-boot VOL] [--dry-run] [--lab-autofill --cred FILE]"
+      echo "usage: aurora-stage1-enrol.sh --volume VOL --object OBJ (--esp-job FILE | --owner USER --group VGID) [--bputil -nc] [--raw] [--compress] [--restore-boot VOL] [--dry-run] [--lab-autofill --cred FILE]"
+      echo "  --group is the APFS volume group of the Aurora installation. An ESP job already contains it."
       echo "  --object expects a Mach-O file by default. Pass --raw for a raw Stage 1 image."
       echo "  --compress applies only to Mach-O objects. Use --dry-run to check the planned arguments."
       exit 0 ;;
@@ -253,6 +254,9 @@ fi
 
 validate_username "$OWNER" || die "missing or invalid owner username (provide --esp-job or --owner)"
 validate_bputil_flags "$BPUTIL_FLAGS" || die "invalid --bputil flags: $BPUTIL_FLAGS"
+# A volume name alone can just as well be macOS's own. The group says which
+# installation is meant, so never enroll, or plan to, without one.
+[ -n "$EXPECTED_GROUP" ] || die "missing --group or --esp-job: give the Aurora installation's APFS volume group, so that macOS can't be enrolled by mistake. Nothing was changed."
 [ -n "$TARGET_VOL" ] || die "missing --volume"
 [ -n "$STAGE1_OBJ" ] || die "missing --object"
 [ -f "$STAGE1_OBJ" ] || die "Stage 1 object not found: $STAGE1_OBJ"
@@ -265,15 +269,27 @@ case "$VOL" in
 esac
 [ -d "$VOL" ] || die "target volume $VOL is not mounted"
 
-# Verify live APFS volume group matches expected volume group when given.
-LIVE_GROUP=$("$DISKUTIL_BIN" info "$VOL" 2>/dev/null | sed -n 's/^ *APFS Volume Group: *//p' | sed -n '1p' | tr 'a-f' 'A-F')
-[ -n "$LIVE_GROUP" ] || die "could not determine APFS Volume Group for $VOL"
-if [ -n "$EXPECTED_GROUP" ]; then
-  EXP_UP=$(printf '%s' "$EXPECTED_GROUP" | tr 'a-f' 'A-F')
-  validate_uuid "$EXP_UP" || die "invalid volume group UUID: $EXPECTED_GROUP"
-  if [ "$LIVE_GROUP" != "$EXP_UP" ]; then
-    die "$VOL APFS Volume Group ($LIVE_GROUP) does not match expected group ($EXP_UP)"
-  fi
+# Verify live APFS volume group matches expected volume group.
+# diskutil runs on its own because a pipe would hide its failure.
+VOL_INFO=$("$DISKUTIL_BIN" info "$VOL" 2>/dev/null) ||
+  die "diskutil could not read $VOL. Nothing was changed."
+LIVE_GROUP=$(printf '%s\n' "$VOL_INFO" | awk '
+  /^[[:space:]]*APFS Volume Group:/ {
+    count++
+    sub(/^[[:space:]]*APFS Volume Group:[[:space:]]*/, "")
+    sub(/[[:space:]]+$/, "")
+    group = toupper($0)
+  }
+  END {
+    if (count != 1) exit 1
+    print group
+  }
+') || die "could not find exactly one APFS Volume Group for $VOL. Nothing was changed."
+validate_uuid "$LIVE_GROUP" || die "invalid APFS Volume Group for $VOL: $LIVE_GROUP. Nothing was changed."
+EXP_UP=$(printf '%s' "$EXPECTED_GROUP" | tr 'a-f' 'A-F')
+validate_uuid "$EXP_UP" || die "invalid volume group UUID: $EXPECTED_GROUP"
+if [ "$LIVE_GROUP" != "$EXP_UP" ]; then
+  die "$VOL APFS Volume Group ($LIVE_GROUP) does not match expected group ($EXP_UP)"
 fi
 
 # Verify Stage 1 SHA-256 if provided.
@@ -337,7 +353,6 @@ check_recovery_pairing() {
   case "$state" in
     paired) return 0 ;;
     startup-disk)
-      [ -n "$EXPECTED_GROUP" ] || die "Startup Disk requires a verified target group"
       say "In Apple's Startup Disk, select the volume named ${VOL##*/} and authorize it there."
       say "If it is missing or requires reinstallation, stop and leave Recovery open."
       say "Enrollment is pending. Verify the selected disk and pairing before continuing."

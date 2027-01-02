@@ -1509,4 +1509,153 @@
       XCTAssertFalse(FileManager.default.fileExists(atPath: decodeDir.path))
     }
   }
+
+  final class NativeStubRestoreCacheTests: XCTestCase {
+    private actor PatternSource: FirmwareRangeReading {
+      nonisolated let sizeBytes: Int
+      private var reads = 0
+
+      init(sizeBytes: Int = 16 << 20) {
+        self.sizeBytes = sizeBytes
+      }
+
+      func read(offset: Int, count: Int) async throws -> Data {
+        reads += 1
+        return Data((offset..<(offset + count)).map { UInt8(truncatingIfNeeded: $0 &* 13 &+ 7) })
+      }
+
+      func count() -> Int { reads }
+    }
+
+    private func temporaryDirectory() throws -> URL {
+      let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("aurora-restore-cache-\(UUID().uuidString)", isDirectory: true)
+      try FileManager.default.createDirectory(
+        at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      return url
+    }
+
+    private func seedCacheDirectory(_ location: URL, identity: Data) throws {
+      try FileManager.default.createDirectory(
+        at: location, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      let marker = location.appendingPathComponent("identity.json")
+      try identity.write(to: marker)
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: marker.path)
+    }
+
+    func testInitRejectsSymlinkDirectoryAndOversizedBinEntries() throws {
+      let directory = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let identity = Data("cache-security".utf8)
+      let source = PatternSource()
+
+      // Symlink `.bin` entry must be rejected without following the link.
+      let target = directory.appendingPathComponent("outside.bin")
+      try Data(repeating: 0x41, count: 4096).write(to: target)
+      let symlinkCache = directory.appendingPathComponent("symlink-cache", isDirectory: true)
+      try seedCacheDirectory(symlinkCache, identity: identity)
+      try FileManager.default.createSymbolicLink(
+        atPath: symlinkCache.appendingPathComponent("0-4096.bin").path,
+        withDestinationPath: target.path)
+      XCTAssertThrowsError(
+        try NativeStubRestoreCache(
+          source: source, root: symlinkCache, owner: geteuid(), identity: identity)
+      ) { error in
+        XCTAssertEqual(error as? NativeStubFileError, .unsafeFile)
+      }
+
+      // Directory disguised as `.bin` must be rejected.
+      let dirCache = directory.appendingPathComponent("dir-cache", isDirectory: true)
+      try seedCacheDirectory(dirCache, identity: identity)
+      try FileManager.default.createDirectory(
+        at: dirCache.appendingPathComponent("0-4096.bin"), withIntermediateDirectories: false,
+        attributes: [.posixPermissions: 0o700])
+      XCTAssertThrowsError(
+        try NativeStubRestoreCache(
+          source: source, root: dirCache, owner: geteuid(), identity: identity)
+      ) { error in
+        XCTAssertEqual(error as? NativeStubFileError, .unsafeFile)
+      }
+
+      // Regular `.bin` larger than 8 MiB must be rejected.
+      let oversizedCache = directory.appendingPathComponent("oversized-cache", isDirectory: true)
+      try seedCacheDirectory(oversizedCache, identity: identity)
+      let oversizedPath = oversizedCache.appendingPathComponent("0-9999999.bin").path
+      let fd = open(oversizedPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+      XCTAssertGreaterThanOrEqual(fd, 0)
+      XCTAssertEqual(ftruncate(fd, off_t((8 << 20) + 1)), 0)
+      close(fd)
+      XCTAssertThrowsError(
+        try NativeStubRestoreCache(
+          source: source, root: oversizedCache, owner: geteuid(), identity: identity)
+      ) { error in
+        XCTAssertEqual(error as? NativeStubFileError, .unsafeFile)
+      }
+    }
+
+    func testOrphanBinWithoutJsonAndCorruptJsonAreDroppedAndRedownloaded() async throws {
+      let directory = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let identity = Data("orphan-and-corrupt".utf8)
+      let location = directory.appendingPathComponent("cache", isDirectory: true)
+      try seedCacheDirectory(location, identity: identity)
+
+      // Seed an orphan 1 MiB `.bin` with no companion `.json`.
+      let orphanBin = location.appendingPathComponent("0-65536.bin")
+      try Data(repeating: 0xee, count: 1 << 20).write(to: orphanBin)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o600], ofItemAtPath: orphanBin.path)
+
+      // Seed a `.bin` paired with a corrupt `.json`.
+      let corruptBin = location.appendingPathComponent("65536-65536.bin")
+      let corruptJson = location.appendingPathComponent("65536-65536.json")
+      try Data(repeating: 0xdd, count: 65536).write(to: corruptBin)
+      try Data("not-valid-json".utf8).write(to: corruptJson)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o600], ofItemAtPath: corruptBin.path)
+      try FileManager.default.setAttributes(
+        [.posixPermissions: 0o600], ofItemAtPath: corruptJson.path)
+
+      let source = PatternSource()
+      let cache = try NativeStubRestoreCache(
+        source: source, root: location, owner: geteuid(), identity: identity)
+
+      let first = try await cache.read(offset: 0, count: 65536)
+      let second = try await cache.read(offset: 65536, count: 65536)
+      let expectedFirst = Data((0..<65536).map { UInt8(truncatingIfNeeded: $0 &* 13 &+ 7) })
+      let expectedSecond = Data(
+        (65536..<131072).map { UInt8(truncatingIfNeeded: $0 &* 13 &+ 7) })
+      XCTAssertEqual(first, expectedFirst)
+      XCTAssertEqual(second, expectedSecond)
+      let readsAfterRepair = await source.count()
+      XCTAssertEqual(readsAfterRepair, 2)
+
+      // Reopening the cache should now serve both ranges from disk with 0 source reads.
+      let reopened = try NativeStubRestoreCache(
+        source: source, root: location, owner: geteuid(), identity: identity)
+      let cachedFirst = try await reopened.read(offset: 0, count: 65536)
+      let cachedSecond = try await reopened.read(offset: 65536, count: 65536)
+      XCTAssertEqual(cachedFirst, expectedFirst)
+      XCTAssertEqual(cachedSecond, expectedSecond)
+      let readsAfterReopen = await source.count()
+      XCTAssertEqual(readsAfterReopen, 2)
+    }
+
+    func testInitScansManyCachedBinEntries() throws {
+      let directory = try temporaryDirectory()
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let identity = Data("many-entries".utf8)
+      let location = directory.appendingPathComponent("cache", isDirectory: true)
+      try seedCacheDirectory(location, identity: identity)
+      let chunk = Data(repeating: 0x22, count: 4096)
+      for i in 0..<256 {
+        let file = location.appendingPathComponent("\(i * 4096)-4096.bin")
+        try chunk.write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+      }
+      let source = PatternSource()
+      _ = try NativeStubRestoreCache(
+        source: source, root: location, owner: geteuid(), identity: identity)
+    }
+  }
 #endif

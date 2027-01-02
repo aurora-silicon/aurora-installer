@@ -744,17 +744,17 @@ final class ProResInitFirmwareTests: XCTestCase {
   /// (code, address) of every function whose name starts with `prefix`, the
   /// image's table addresses by name, and the image.
   static func functions(_ raw: Data, prefix: String) throws -> (
-    [(code: ArraySlice<UInt8>, address: UInt64)], [String: UInt64], ProResInitFirmware.Image
+    [(code: Data, address: UInt64)], [String: UInt64], ProResInitFirmware.Image
   ) {
-    let image = try XCTUnwrap(try ProResInitFirmware.appleProResHW([UInt8](raw)))
-    var found = [(code: ArraySlice<UInt8>, address: UInt64)]()
+    let image = try XCTUnwrap(try ProResInitFirmware.appleProResHW(raw))
+    var found = [(code: Data, address: UInt64)]()
     var tables = [String: UInt64]()
     for symbol in image.symbols {
       if symbol.name.hasSuffix(".figs") { tables[symbol.name] = symbol.value }
       guard symbol.name.hasPrefix(prefix) else { continue }
       let length = try XCTUnwrap(image.length(of: symbol))
       let start = try XCTUnwrap(image.fileOffset(symbol.value, Int(length)))
-      found.append((image.bytes[start..<(start + Int(length))], symbol.value))
+      found.append((image.slice(start, count: Int(length)), symbol.value))
     }
     return (found, tables, image)
   }
@@ -1027,13 +1027,13 @@ final class ProResInitFirmwareTests: XCTestCase {
     XCTAssertNil(try ProResInitFirmware.extract(from: nonZero, chipID: 0x6031))
     // An init that does more than store its arguments proves nothing.
     let (_, raw) = Self.t6031Image()
-    let image = try XCTUnwrap(try ProResInitFirmware.appleProResHW([UInt8](raw)))
+    let image = try XCTUnwrap(try ProResInitFirmware.appleProResHW(raw))
     XCTAssertEqual(ProResInitFirmware.context(image, chipID: 0x6031).fields[8], 0)
     let start = try XCTUnwrap(image.fileOffset(Self.initAddress, 4))
     var patched = raw
     // STR x9, [x8, #8]
     patched.replaceSubrange((start + 16)..<(start + 20), with: [0x09, 0x05, 0x00, 0xF9])
-    let patchedImage = try XCTUnwrap(try ProResInitFirmware.appleProResHW([UInt8](patched)))
+    let patchedImage = try XCTUnwrap(try ProResInitFirmware.appleProResHW(patched))
     XCTAssertNil(ProResInitFirmware.context(patchedImage, chipID: 0x6031).fields[8])
     XCTAssertThrowsError(try ProResInitFirmware.extract(from: patched, chipID: 0x6031)) {
       XCTAssertEqual($0 as? ProResInitFirmware.Failure, .malformed("unresolved die wrapper"))
@@ -1072,7 +1072,7 @@ final class ProResInitFirmwareTests: XCTestCase {
       ])
     }
     let (_, raw) = Self.t6031Image(extra: [("_set_tunables_ldp", build)])
-    let image = try XCTUnwrap(try ProResInitFirmware.appleProResHW([UInt8](raw)))
+    let image = try XCTUnwrap(try ProResInitFirmware.appleProResHW(raw))
     XCTAssertNil(ProResInitFirmware.context(image, chipID: 0x6031).fields[8])
     XCTAssertThrowsError(try ProResInitFirmware.extract(from: raw, chipID: 0x6031))
   }
@@ -1091,7 +1091,7 @@ final class ProResInitFirmwareTests: XCTestCase {
     }
     for (name, build) in [("_tail", tail), ("_address", address)] {
       let (_, raw) = Self.t6031Image(extra: [(name, build)])
-      let image = try XCTUnwrap(try ProResInitFirmware.appleProResHW([UInt8](raw)))
+      let image = try XCTUnwrap(try ProResInitFirmware.appleProResHW(raw))
       XCTAssertNil(ProResInitFirmware.context(image, chipID: 0x6031).fields[8], name)
       XCTAssertThrowsError(try ProResInitFirmware.extract(from: raw, chipID: 0x6031))
     }
@@ -1100,11 +1100,11 @@ final class ProResInitFirmwareTests: XCTestCase {
   func testT6031ContextInitWithANarrowStore() throws {
     // STRB w9, [x8, #8] in init: the field may not be the argument.
     let (_, raw) = Self.t6031Image()
-    let image = try XCTUnwrap(try ProResInitFirmware.appleProResHW([UInt8](raw)))
+    let image = try XCTUnwrap(try ProResInitFirmware.appleProResHW(raw))
     let start = try XCTUnwrap(image.fileOffset(Self.initAddress, 4))
     var patched = raw
     patched.replaceSubrange((start + 16)..<(start + 20), with: [0x09, 0x21, 0x00, 0x39])
-    let patchedImage = try XCTUnwrap(try ProResInitFirmware.appleProResHW([UInt8](patched)))
+    let patchedImage = try XCTUnwrap(try ProResInitFirmware.appleProResHW(patched))
     XCTAssertNil(ProResInitFirmware.context(patchedImage, chipID: 0x6031).fields[8])
   }
 
@@ -1218,5 +1218,306 @@ final class ProResInitFirmwareTests: XCTestCase {
         try XCTUnwrap(UInt64($0.trimmingCharacters(in: .whitespaces).dropFirst(2), radix: 16))
       }
     XCTAssertEqual(Set(listed), ProResInitFirmware.chipIDs)
+  }
+
+  /// Build a minimal synthetic Mach-O with explicit sections and symbols for
+  /// testing binary-search and boundary behavior directly.
+  private static func rawMachO(
+    sections: [(address: UInt64, size: UInt64, offset: UInt32)],
+    symbols: [(name: String, section: UInt8, value: UInt64)],
+    payloadSize: Int = 0x4000
+  ) -> Data {
+    var strings = Data([0])
+    var nlist = Data()
+    for symbol in symbols {
+      put32(&nlist, UInt32(strings.count))
+      nlist.append(contentsOf: [0x0E, symbol.section, 0, 0])
+      put64(&nlist, symbol.value)
+      strings.append(Data(symbol.name.utf8) + Data([0]))
+    }
+
+    var commands = Data()
+    var ncmds: UInt32 = 0
+    if !sections.isEmpty {
+      let cmdSize = UInt32(72 + sections.count * 80)
+      put32(&commands, 0x19)
+      put32(&commands, cmdSize)
+      commands.append(name16("__TEXT"))
+      put64(&commands, sections[0].address)
+      put64(&commands, sections[0].size)
+      put64(&commands, UInt64(sections[0].offset))
+      put64(&commands, sections[0].size)
+      put32(&commands, 5)
+      put32(&commands, 5)
+      put32(&commands, UInt32(sections.count))
+      put32(&commands, 0)
+      for (index, section) in sections.enumerated() {
+        commands.append(name16("__sec\(index)"))
+        commands.append(name16("__TEXT"))
+        put64(&commands, section.address)
+        put64(&commands, section.size)
+        put32(&commands, section.offset)
+        commands.append(Data(count: 28))
+      }
+      ncmds += 1
+    }
+
+    let symOffset = max(0x1000, ((32 + commands.count + 24 + 0xFFF) & ~0xFFF))
+    let strOffset = symOffset + nlist.count
+    if !symbols.isEmpty {
+      put32(&commands, 0x2)
+      put32(&commands, 24)
+      put32(&commands, UInt32(symOffset))
+      put32(&commands, UInt32(symbols.count))
+      put32(&commands, UInt32(strOffset))
+      put32(&commands, UInt32(strings.count))
+      ncmds += 1
+    }
+
+    var out = Data()
+    for value: UInt32 in [0xFEED_FACF, 0x0100_000C, 0, 0xB, ncmds, UInt32(commands.count), 0, 0] {
+      put32(&out, value)
+    }
+    out.append(commands)
+    let totalSize = max(payloadSize, strOffset + strings.count)
+    if out.count < symOffset {
+      out.append(Data(count: symOffset - out.count))
+    }
+    if !symbols.isEmpty {
+      out.append(nlist)
+      out.append(strings)
+    }
+    if out.count < totalSize {
+      out.append(Data(count: totalSize - out.count))
+    }
+    return out
+  }
+
+  private static func sliceWithNonZeroStart(_ data: Data, prefix: Int = 137, suffix: Int = 73)
+    -> Data
+  {
+    var padded = Data(repeating: 0xAA, count: prefix)
+    padded.append(data)
+    padded.append(Data(repeating: 0x55, count: suffix))
+    let sliced = padded[prefix..<(prefix + data.count)]
+    XCTAssertEqual(sliced.startIndex, prefix)
+    XCTAssertEqual(sliced.count, data.count)
+    return sliced
+  }
+
+  func testNonZeroDataSliceStartIndexSafety() throws {
+    // T6041 thin image and kernel collection sliced at a non-zero Data.startIndex.
+    let tables = Self.standard(seed: 19)
+    let expected6041 = Self.expected(tables)
+    let thin = Self.image(tables, Self.standardSelectors)
+    let slicedThin = Self.sliceWithNonZeroStart(thin, prefix: 137)
+    XCTAssertEqual(try ProResInitFirmware.extract(from: slicedThin), expected6041)
+
+    let col = Self.collection(Self.image(tables, Self.standardSelectors, origin: 0x4000))
+    let slicedCol = Self.sliceWithNonZeroStart(col, prefix: 251)
+    XCTAssertEqual(try ProResInitFirmware.extract(from: slicedCol), expected6041)
+
+    // T6031 die-wrapper path (exercises context, evaluate, words, movz, decode) with non-zero startIndex.
+    let (t6031Tables, t6031Raw) = Self.t6031Image()
+    let expected6031 = Self.apri(
+      0x6031, [t6031Tables[0].rows, t6031Tables[2].rows, t6031Tables[4].rows])
+    let sliced6031 = Self.sliceWithNonZeroStart(t6031Raw, prefix: 509)
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: sliced6031, chipID: 0x6031), expected6031)
+    let sliced6031Col = Self.sliceWithNonZeroStart(Self.collection(t6031Raw), prefix: 77)
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: sliced6031Col, chipID: 0x6031), expected6031)
+
+    // T6050 callerTargets + references path with non-zero startIndex.
+    let (t6050Tables, t6050Raw) = Self.t6050Image()
+    let ctrl =
+      t6050Tables[4].rows
+      + t6050Tables[5].rows.map { (offset: $0.offset + 0x1000, mask: $0.mask, value: $0.value) }
+    let expected6050 = Self.apri(
+      0x6050, [t6050Tables[0].rows, t6050Tables[1].rows, t6050Tables[3].rows, ctrl])
+    let sliced6050 = Self.sliceWithNonZeroStart(t6050Raw, prefix: 311)
+    XCTAssertEqual(
+      try ProResInitFirmware.extract(from: sliced6050, chipID: 0x6050), expected6050)
+  }
+
+  func testBinarySearchEmptyAndSingleEntry() throws {
+    // 0 symbols, 0 sections.
+    let empty = try ProResInitFirmware.Image(Self.rawMachO(sections: [], symbols: []))
+    XCTAssertNil(empty.fileOffset(0x1000, 4))
+    XCTAssertNil(empty.fileOffset(0x1000, 0))
+    XCTAssertNil(
+      empty.length(of: ProResInitFirmware.Symbol(name: "_a", value: 0x1000, section: 1)))
+
+    // 1 section, 0 symbols.
+    let oneSecNoSym = try ProResInitFirmware.Image(
+      Self.rawMachO(sections: [(0x2000, 0x100, 0x1000)], symbols: []))
+    XCTAssertTrue(oneSecNoSym.sectionsNonOverlapping)
+    XCTAssertNil(oneSecNoSym.fileOffset(0x1FFF, 4))
+    XCTAssertEqual(oneSecNoSym.fileOffset(0x2000, 4), 0x1000)
+    XCTAssertEqual(oneSecNoSym.fileOffset(0x20FC, 4), 0x10FC)
+    XCTAssertNil(oneSecNoSym.fileOffset(0x20FD, 4))
+    XCTAssertNil(oneSecNoSym.fileOffset(0x2100, 4))
+    XCTAssertNil(oneSecNoSym.fileOffset(0x2000, -1))
+    XCTAssertEqual(
+      oneSecNoSym.length(of: ProResInitFirmware.Symbol(name: "_a", value: 0x2020, section: 1)),
+      0xE0)
+    XCTAssertNil(
+      oneSecNoSym.length(of: ProResInitFirmware.Symbol(name: "_a", value: 0x2100, section: 1)))
+
+    // 1 section, 1 symbol.
+    let oneEach = try ProResInitFirmware.Image(
+      Self.rawMachO(
+        sections: [(0x2000, 0x100, 0x1000)],
+        symbols: [("_only", 1, 0x2040)]))
+    // Exact hit on the single symbol: falls through to section end.
+    XCTAssertEqual(oneEach.length(of: oneEach.symbols[0]), 0xC0)
+    // Query below the single symbol: ends at the single symbol.
+    XCTAssertEqual(
+      oneEach.length(of: ProResInitFirmware.Symbol(name: "_low", value: 0x2000, section: 1)), 0x40)
+    // Query above the single symbol: falls through to section end.
+    XCTAssertEqual(
+      oneEach.length(of: ProResInitFirmware.Symbol(name: "_hi", value: 0x2080, section: 1)), 0x80)
+    // Query at or past section end.
+    XCTAssertNil(
+      oneEach.length(of: ProResInitFirmware.Symbol(name: "_end", value: 0x2100, section: 1)))
+    // Query in non-existent section.
+    XCTAssertNil(
+      oneEach.length(of: ProResInitFirmware.Symbol(name: "_bad", value: 0x2040, section: 2)))
+    XCTAssertNil(
+      oneEach.length(of: ProResInitFirmware.Symbol(name: "_nosect", value: 0x2040, section: 0)))
+  }
+
+  func testBinarySearchDuplicatesBetweenEntriesAndOutOfRange() throws {
+    // Unsorted sections and unsorted + duplicate symbols across 3 sections.
+    let sections: [(address: UInt64, size: UInt64, offset: UInt32)] = [
+      (0x5000, 0x200, 0x1800),  // section 1
+      (0x1000, 0x300, 0x1000),  // section 2
+      (0x8000, 0x100, 0x2000),  // section 3
+    ]
+    let symbols: [(name: String, section: UInt8, value: UInt64)] = [
+      ("_s1_dupA", 1, 0x5040),
+      ("_s1_dupB", 1, 0x5040),
+      ("_s1_dupC", 1, 0x5040),
+      ("_s1_endA", 1, 0x5180),
+      ("_s1_endB", 1, 0x5180),
+      ("_s1_first", 1, 0x5000),
+      ("_s2_mid", 2, 0x1100),
+      ("_s2_low", 2, 0x1010),
+      ("_s3_only", 3, 0x8020),
+    ]
+    let raw = Self.rawMachO(sections: sections, symbols: symbols, payloadSize: 0x4000)
+    let image = try ProResInitFirmware.Image(Self.sliceWithNonZeroStart(raw, prefix: 99))
+    XCTAssertTrue(image.sectionsNonOverlapping)
+
+    // Reference naive linear implementations matching pre-optimization semantics.
+    func linearLength(_ symbol: ProResInitFirmware.Symbol) -> UInt64? {
+      let later = image.symbols.lazy
+        .filter { $0.section == symbol.section && $0.value > symbol.value }
+        .map(\.value).min()
+      if let later { return later - symbol.value }
+      guard let section = image.sections.first(where: { $0.index == symbol.section }) else {
+        return nil
+      }
+      if symbol.value >= section.address {
+        let distance = symbol.value - section.address
+        return distance < section.size ? section.size - distance : nil
+      }
+      let (length, overflow) = section.size.addingReportingOverflow(section.address - symbol.value)
+      return overflow ? nil : length
+    }
+
+    func linearFileOffset(_ address: UInt64, _ size: Int) -> Int? {
+      guard size >= 0 else { return nil }
+      for section in image.sections
+      where section.address <= address && address - section.address <= section.size
+        && UInt64(size) <= section.size - (address - section.address)
+      {
+        guard let distance = Int(exactly: address - section.address) else { return nil }
+        let (offset, overflow) = section.offset.addingReportingOverflow(distance)
+        return !overflow && offset >= 0 && offset <= image.bytes.count - size ? offset : nil
+      }
+      return nil
+    }
+
+    // Verify exact parity for every symbol in the image.
+    for symbol in image.symbols {
+      XCTAssertEqual(image.length(of: symbol), linearLength(symbol), symbol.name)
+    }
+
+    // Duplicates at 0x5040 must skip all 3 duplicates and reach 0x5180 (length 0x140).
+    XCTAssertEqual(
+      image.length(of: ProResInitFirmware.Symbol(name: "_q", value: 0x5040, section: 1)), 0x140)
+    // Duplicates at 0x5180 (last in section 1) must fall through to section 1 end (0x5200 - 0x5180 = 0x80).
+    XCTAssertEqual(
+      image.length(of: ProResInitFirmware.Symbol(name: "_q", value: 0x5180, section: 1)), 0x80)
+    // Between-entry addresses.
+    XCTAssertEqual(
+      image.length(of: ProResInitFirmware.Symbol(name: "_q", value: 0x5020, section: 1)), 0x20)
+    XCTAssertEqual(
+      image.length(of: ProResInitFirmware.Symbol(name: "_q", value: 0x50A0, section: 1)), 0xE0)
+    // Out-of-range low and high addresses for length(of:).
+    XCTAssertEqual(
+      image.length(of: ProResInitFirmware.Symbol(name: "_q", value: 0x4F00, section: 1)), 0x100)
+    XCTAssertNil(
+      image.length(of: ProResInitFirmware.Symbol(name: "_q", value: 0x5200, section: 1)))
+    XCTAssertNil(
+      image.length(of: ProResInitFirmware.Symbol(name: "_q", value: 0x9000, section: 3)))
+
+    // Section fileOffset boundary tests: low, exact starts, interiors, ends, gaps, high.
+    let probeAddresses: [UInt64] = [
+      0x0, 0x0FFF, 0x1000, 0x1100, 0x12FC, 0x12FD, 0x1300,
+      0x4FFF, 0x5000, 0x51FC, 0x51FD, 0x5200,
+      0x7FFF, 0x8000, 0x80FC, 0x80FD, 0x8100, 0xFFFF_FFFF_FFFF_FFFF,
+    ]
+    for address in probeAddresses {
+      for size in [0, 1, 4, 8, 0x100, 0x300] {
+        XCTAssertEqual(
+          image.fileOffset(address, size), linearFileOffset(address, size),
+          "addr=\(String(address, radix: 16)) size=\(size)")
+      }
+    }
+  }
+
+  func testOverlappingSectionsFallbackParity() throws {
+    let sections: [(address: UInt64, size: UInt64, offset: UInt32)] = [
+      (0x1000, 0x400, 0x1000),  // outer section
+      (0x1100, 0x100, 0x1800),  // nested overlapping section
+    ]
+    let raw = Self.rawMachO(sections: sections, symbols: [], payloadSize: 0x4000)
+    let image = try ProResInitFirmware.Image(raw)
+    XCTAssertFalse(image.sectionsNonOverlapping)
+    // Original linear order prefers the first matching section.
+    XCTAssertEqual(image.fileOffset(0x1150, 4), 0x1150)
+    XCTAssertEqual(image.fileOffset(0x1300, 4), 0x1300)
+    XCTAssertNil(image.fileOffset(0x1400, 4))
+  }
+
+  func testMalformedOffsetsAndTablesRejected() {
+    // Truncated header / bad magic.
+    XCTAssertThrowsError(try ProResInitFirmware.Image(Data()))
+    XCTAssertThrowsError(try ProResInitFirmware.Image(Data(count: 31)))
+
+    // Symbol table offset past end of input.
+    var badSymtab = Self.rawMachO(sections: [(0x1000, 0x100, 0x1000)], symbols: [("_a", 1, 0x1000)])
+    // Patch LC_SYMTAB symoff (located right after LC_SEGMENT_64: 32 + 152 + 8 = 192) to huge value.
+    var huge = Data()
+    Self.put32(&huge, 0x7FFF_0000)
+    badSymtab.replaceSubrange(192..<196, with: huge)
+    XCTAssertThrowsError(try ProResInitFirmware.Image(badSymtab)) { error in
+      XCTAssertEqual(
+        error as? ProResInitFirmware.Failure, .malformed("symbol table outside the input"))
+    }
+
+    // String table with missing NUL terminator.
+    var badStrings = Self.rawMachO(
+      sections: [(0x1000, 0x100, 0x1000)], symbols: [("_abc", 1, 0x1000)], payloadSize: 0x1016)
+    // Replace the trailing NULs of the string table with non-NUL bytes.
+    let strStart = 0x1010
+    badStrings.replaceSubrange(
+      (strStart + 1)..<badStrings.count,
+      with: Data(repeating: 0x41, count: badStrings.count - strStart - 1))
+    XCTAssertThrowsError(try ProResInitFirmware.Image(badStrings)) { error in
+      XCTAssertEqual(error as? ProResInitFirmware.Failure, .malformed("invalid string"))
+    }
   }
 }

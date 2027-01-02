@@ -109,11 +109,15 @@
       let files = try FileManager.default.contentsOfDirectory(atPath: root.path)
       guard files.count <= 8193 else { throw NativeStubFileError.cacheFull }
       retained = 0
+      let (dirFD, _) = try tree.writableParent("identity.json")
+      defer { close(dirFD) }
       for name in files where name.hasSuffix(".bin") {
-        let descriptor = try tree.fileDescriptor(name)
-        defer { close(descriptor) }
+        guard NativeHandoffEvidence.safeRelative(name) else {
+          throw NativeStubFileError.unsafeFile
+        }
         var status = stat()
-        guard fstat(descriptor, &status) == 0, status.st_uid == owner,
+        guard Darwin.fstatat(dirFD, name, &status, AT_SYMLINK_NOFOLLOW) == 0,
+          status.st_uid == owner,
           status.st_mode & S_IFMT == S_IFREG, status.st_size >= 0, status.st_size <= 8 << 20
         else { throw NativeStubFileError.unsafeFile }
         retained += Int(status.st_size)
@@ -401,23 +405,41 @@
     nonisolated private static func readVerified(
       tree: NativeHandoffFileTree, name: String, count: Int
     ) async throws -> (hit: Data?, corrupt: Bool, droppedBytes: Int) {
-      if try tree.isAbsent(name + ".json") {
+      let (dirFD, jsonLeaf) = try tree.writableParent(name + ".json")
+      defer { close(dirFD) }
+      var jsonStatus = stat()
+      if Darwin.fstatat(dirFD, jsonLeaf, &jsonStatus, AT_SYMLINK_NOFOLLOW) != 0 {
+        guard errno == ENOENT else { throw NativeHandoffValidationError.unsafePath }
         // An interrupted write or power loss can leave an orphan `.bin` with
         // no companion `.json`. Flag it as corrupt so the caller unlinks it
         // cleanly before redownloading instead of hitting `EEXIST` on publish.
-        if try !tree.isAbsent(name + ".bin") {
-          let orphanSize = (try? tree.read(name + ".bin", maximum: 8 << 20).count) ?? 0
+        let binLeaf = String(jsonLeaf.dropLast(".json".count)) + ".bin"
+        var binStatus = stat()
+        if Darwin.fstatat(dirFD, binLeaf, &binStatus, AT_SYMLINK_NOFOLLOW) == 0 {
+          let orphanSize =
+            binStatus.st_mode & S_IFMT == S_IFREG && binStatus.st_size >= 0
+              && binStatus.st_size <= 8 << 20
+            ? Int(binStatus.st_size) : 0
           return (nil, true, orphanSize)
         }
+        guard errno == ENOENT else { throw NativeHandoffValidationError.unsafePath }
         return (nil, false, 0)
       }
       let record = try? JSONDecoder().decode(
         NativeStubFileIdentity.self,
         from: tree.read(name + ".json", maximum: 4096))
+      guard let record, record.bytes == count else {
+        let binLeaf = String(jsonLeaf.dropLast(".json".count)) + ".bin"
+        var binStatus = stat()
+        let dropped =
+          Darwin.fstatat(dirFD, binLeaf, &binStatus, AT_SYMLINK_NOFOLLOW) == 0
+            && binStatus.st_mode & S_IFMT == S_IFREG && binStatus.st_size >= 0
+            && binStatus.st_size <= 8 << 20
+          ? Int(binStatus.st_size) : 0
+        return (nil, true, dropped)
+      }
       let bytes = try? tree.read(name + ".bin", maximum: 8 << 20)
-      if let record, let bytes, record.bytes == count, bytes.count == count,
-        NativeStubFileStore.hash(bytes) == record.sha256
-      {
+      if let bytes, bytes.count == count, NativeStubFileStore.hash(bytes) == record.sha256 {
         return (bytes, false, 0)
       }
       return (nil, true, bytes?.count ?? 0)

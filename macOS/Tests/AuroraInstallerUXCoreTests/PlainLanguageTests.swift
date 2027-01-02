@@ -6,6 +6,27 @@
   @testable import AuroraInstallerUXCore
 
   final class PlainLanguageTests: XCTestCase {
+    func testEraseLinuxIsAvailableFromTheFirstPage() {
+      func available(
+        choosing: Bool, checked: Bool = true, review: Bool = false, removal: Bool = false,
+        session: Bool? = nil
+      ) -> Bool {
+        PlainLanguage.eraseLinuxAvailable(
+          choosingSystem: choosing, pendingInstallationChecked: checked, removalNeedsReview: review,
+          removalOpen: removal, sessionCanChangeChannel: session)
+      }
+      XCTAssertTrue(available(choosing: true))
+      XCTAssertTrue(available(choosing: false, session: true))
+      XCTAssertFalse(available(choosing: false, session: false), "an installation is running")
+      XCTAssertFalse(available(choosing: false), "the page is still being checked")
+      XCTAssertFalse(available(choosing: true, review: true))
+      XCTAssertFalse(available(choosing: true, removal: true))
+      XCTAssertFalse(
+        available(choosing: true, checked: false), "an earlier installation may be unfinished")
+      XCTAssertFalse(available(choosing: true, session: false), "an installation is still running")
+      XCTAssertTrue(available(choosing: false, checked: false, session: true))
+    }
+
     func testAMessageShowsOneSentencePerLineAndKeepsEveryWord() {
       let detail =
         "macOS stub 27.2 is not one this Mac’s policy knows. Choose one of: macOS 13.5 (22G74). The disk wasn’t changed."
@@ -74,6 +95,16 @@
       XCTAssertEqual(
         PlainLanguage.diskCheckFailure(NativeInspectionError.invalidLayout),
         "The disk compatibility check failed. Installation is unavailable. Details: invalidLayout")
+    }
+
+    func testMetadataChangedSaysInstallationHasNotStarted() {
+      let display = PlainLanguage.failure(for: InstallerPlanPreparationError.metadataChanged)
+      XCTAssertEqual(display.headline, "The installation files changed")
+      XCTAssertTrue(display.plainDetail.contains("Installation has not started"))
+      XCTAssertTrue(display.plainDetail.contains("disk wasn’t changed"))
+      XCTAssertFalse(display.plainDetail.contains("Completed steps"))
+      XCTAssertEqual(display.technicalDetail, "metadataChanged")
+      XCTAssertEqual(display.remedy, "Check again to make a new plan.")
     }
 
     func testDiskAccountingPreservesOtherStorageAndNamesTheActualAllocationSource() {
