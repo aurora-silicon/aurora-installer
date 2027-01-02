@@ -13,6 +13,14 @@ import Foundation
         withJSONObject: dict, options: [.sortedKeys, .withoutEscapingSlashes])
     }
 
+    // precondition() does not accept an expression that can throw.
+    func check(
+      line: UInt = #line, _ condition: @autoclosure () throws -> Bool
+    ) rethrows {
+      let passed = try condition()
+      precondition(passed, line: line)
+    }
+
     func refused(line: Int = #line, _ work: () throws -> Void) {
       do {
         try work()
@@ -267,7 +275,7 @@ import Foundation
     // Shared lstat optional-receipt helper: ENOENT -> nil; dangling symlink,
     // live symlink, and unreadable/mode-failing receipt all fail closed.
     let missingReceipt = root.appendingPathComponent("absent-installation.json")
-    precondition(try VendorFirmwareProvenance.readOptionalFile(at: missingReceipt) == nil)
+    try check(VendorFirmwareProvenance.readOptionalFile(at: missingReceipt) == nil)
     let danglingReceipt = root.appendingPathComponent("dangling-installation.json")
     try fm.createSymbolicLink(
       atPath: danglingReceipt.path,
@@ -366,9 +374,9 @@ import Foundation
         })
     }
     precondition(rwMounts == 0 && espWrites == 0)
-    precondition(try Data(contentsOf: stage2URL) == stage2Bytes)
-    precondition(
-      try Data(contentsOf: espDir.appendingPathComponent("vendorfw/firmware.cpio")) == oldEspCpio)
+    try check(Data(contentsOf: stage2URL) == stage2Bytes)
+    try check(
+      Data(contentsOf: espDir.appendingPathComponent("vendorfw/firmware.cpio")) == oldEspCpio)
 
     // Legacy baseline without provenance -> refused BEFORE rw mount/writes, ESP byte-identical.
     refused {
@@ -389,9 +397,9 @@ import Foundation
         })
     }
     precondition(rwMounts == 0 && espWrites == 0)
-    precondition(try Data(contentsOf: stage2URL) == stage2Bytes)
-    precondition(
-      try Data(contentsOf: espDir.appendingPathComponent("vendorfw/firmware.cpio")) == oldEspCpio)
+    try check(Data(contentsOf: stage2URL) == stage2Bytes)
+    try check(
+      Data(contentsOf: espDir.appendingPathComponent("vendorfw/firmware.cpio")) == oldEspCpio)
 
     // Failed write mid-restore MUST roll back all ESP vendorfw/* files and keep Stage 2 intact.
     struct InjectedWriteFailure: Error {}
@@ -421,13 +429,13 @@ import Foundation
           try writeFile(data, to: url)
         })
     }
-    precondition(try Data(contentsOf: stage2URL) == stage2Bytes)
-    precondition(
-      try Data(contentsOf: espDir.appendingPathComponent("vendorfw/firmware.tar")) == oldEspTar)
-    precondition(
-      try Data(contentsOf: espDir.appendingPathComponent("vendorfw/firmware.cpio")) == oldEspCpio)
-    precondition(
-      try Data(contentsOf: espDir.appendingPathComponent("vendorfw/manifest.txt"))
+    try check(Data(contentsOf: stage2URL) == stage2Bytes)
+    try check(
+      Data(contentsOf: espDir.appendingPathComponent("vendorfw/firmware.tar")) == oldEspTar)
+    try check(
+      Data(contentsOf: espDir.appendingPathComponent("vendorfw/firmware.cpio")) == oldEspCpio)
+    try check(
+      Data(contentsOf: espDir.appendingPathComponent("vendorfw/manifest.txt"))
         == oldEspManifest)
 
     // Valid authenticated restore succeeds, leaves Stage 2 byte-identical,
@@ -447,9 +455,9 @@ import Foundation
       write: writeFile)
     precondition(restoredSummary.sha256 == summary.sha256)
     precondition(restoredSummary.bytes == summary.bytes)
-    precondition(try Data(contentsOf: stage2URL) == stage2Bytes)
-    precondition(
-      try Data(contentsOf: espDir.appendingPathComponent("vendorfw/firmware.cpio"))
+    try check(Data(contentsOf: stage2URL) == stage2Bytes)
+    try check(
+      Data(contentsOf: espDir.appendingPathComponent("vendorfw/firmware.cpio"))
         == valid.archive)
     precondition(fm.fileExists(atPath: okBackup.appendingPathComponent("restore.json").path))
     let restoreReport = RecoveryVendorFirmwareExport.formattedRestoreReport(restoredSummary)

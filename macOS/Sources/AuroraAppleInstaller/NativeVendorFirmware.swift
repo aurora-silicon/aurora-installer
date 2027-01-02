@@ -758,7 +758,7 @@
           let preboot = try target.tree("Preboot")
           let recovery = try target.tree("Recovery")
           let ownerID = owner
-          func read(_ role: String, _ path: String, maximum: Int) throws -> Data {
+          @Sendable func read(_ role: String, _ path: String, maximum: Int) throws -> Data {
             guard let record = sourceRecords.first(where: { $0.role == role && $0.path == path })
             else {
               throw NativeFirmwareInputFailure.invalidSource
