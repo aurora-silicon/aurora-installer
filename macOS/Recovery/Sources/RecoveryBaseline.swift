@@ -124,6 +124,31 @@ enum RecoveryBaseline {
       throw RecoveryBaselineFailure(
         message: "Recovery may restore only Stage 2 and its device firmware package.")
     }
+    try applyRestore(files: files, names: names, root: root, backup: backup, write: write)
+  }
+
+  /// Restores ONLY the verified `vendorfw/*` firmware set to the ESP, leaving
+  /// Stage 2 untouched. Backs up existing ESP `vendorfw/*` files first and
+  /// rolls back every attempted file on failure. Callers MUST authenticate the
+  /// owner and verify `VendorFirmwareProvenance.verifyBaseline` beforehand.
+  static func restoreVendorFirmware(
+    files: [String: Data], root: URL, backup: URL,
+    write: (Data, URL) throws -> Void
+  ) throws {
+    let required = Set(vendorPaths)
+    let allowed = required.union([optionalVendorPath])
+    let names = files.keys.sorted()
+    guard required.isSubset(of: Set(names)), Set(names).isSubset(of: allowed) else {
+      throw RecoveryBaselineFailure(
+        message: "Vendor firmware restore may write only the verified vendorfw/* set.")
+    }
+    try applyRestore(files: files, names: names, root: root, backup: backup, write: write)
+  }
+
+  private static func applyRestore(
+    files: [String: Data], names: [String], root: URL, backup: URL,
+    write: (Data, URL) throws -> Void
+  ) throws {
     for name in names {
       guard let data = files[name], !data.isEmpty, data.count <= limit(name) else {
         throw RecoveryBaselineFailure(message: "Invalid replacement recovery file: \(name)")
