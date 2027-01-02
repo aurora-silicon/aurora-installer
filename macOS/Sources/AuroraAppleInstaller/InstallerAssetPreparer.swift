@@ -1,4 +1,5 @@
 #if os(macOS)
+  import Darwin
   import Foundation
 
   public struct InstallerAssetPreparationRequest: Sendable {
@@ -181,8 +182,10 @@
         }
         let available = artifacts.allSatisfy { staged in
           guard
-            staged.fileURL.deletingLastPathComponent().standardizedFileURL
-              == stagingDirectory.standardizedFileURL,
+            Self.sameDirectory(
+              staged.fileURL.deletingLastPathComponent(),
+              stagingDirectory
+            ),
             let values = try? staged.fileURL.resourceValues(forKeys: [
               .isRegularFileKey, .fileSizeKey,
             ]),
@@ -223,6 +226,10 @@
 
       let stagedPayload: StagedInstallerArtifact
       if let previous = previouslyPrepared, previous.installer == installer,
+        Self.sameDirectory(
+          previous.payload.fileURL.deletingLastPathComponent(),
+          stagingDirectory
+        ),
         payloadFileIsPresent(previous.payload)
       {
         stagedPayload = previous.payload
@@ -243,6 +250,83 @@
         payload: stagedPayload,
         installerCompatibility: catalog.installerCompatibility
       )
+    }
+
+    private enum DirectoryLookup {
+      case directory(dev: dev_t, ino: ino_t)
+      case missing
+      case invalid
+    }
+
+    private struct MissingDirectoryPath: Equatable {
+      let ancestorDev: dev_t
+      let ancestorIno: ino_t
+      let trailingComponents: [String]
+    }
+
+    static func sameDirectory(_ lhs: URL, _ rhs: URL) -> Bool {
+      switch (lookupDirectory(at: lhs), lookupDirectory(at: rhs)) {
+      case (.directory(let lhsDev, let lhsIno), .directory(let rhsDev, let rhsIno)):
+        return lhsDev == rhsDev && lhsIno == rhsIno
+      case (.missing, .missing):
+        guard let lhsMissing = missingDirectoryPath(for: lhs),
+          let rhsMissing = missingDirectoryPath(for: rhs)
+        else {
+          return false
+        }
+        return lhsMissing == rhsMissing
+      default:
+        return false
+      }
+    }
+
+    private static func lookupDirectory(at url: URL) -> DirectoryLookup {
+      guard url.isFileURL else { return .invalid }
+      return url.withUnsafeFileSystemRepresentation { path in
+        guard let path else { return .invalid }
+        var info = stat()
+        if lstat(path, &info) == 0 {
+          guard (info.st_mode & S_IFMT) == S_IFDIR else {
+            return .invalid
+          }
+          return .directory(dev: info.st_dev, ino: info.st_ino)
+        }
+        return errno == ENOENT ? .missing : .invalid
+      }
+    }
+
+    private static func missingDirectoryPath(for url: URL) -> MissingDirectoryPath? {
+      guard url.isFileURL,
+        let rawPath = url.withUnsafeFileSystemRepresentation({ $0.map { String(cString: $0) } }),
+        rawPath.hasPrefix("/")
+      else {
+        return nil
+      }
+      var components = rawPath.split(separator: "/", omittingEmptySubsequences: true).map(
+        String.init)
+      var trailing = [String]()
+      while !components.isEmpty {
+        trailing.append(components.removeLast())
+        let ancestorPath = components.isEmpty ? "/" : "/" + components.joined(separator: "/")
+        var info = stat()
+        if stat(ancestorPath, &info) == 0 {
+          guard (info.st_mode & S_IFMT) == S_IFDIR else {
+            return nil
+          }
+          if trailing.contains(".") || trailing.contains("..") {
+            return nil
+          }
+          return MissingDirectoryPath(
+            ancestorDev: info.st_dev,
+            ancestorIno: info.st_ino,
+            trailingComponents: trailing.reversed()
+          )
+        }
+        if errno != ENOENT {
+          return nil
+        }
+      }
+      return nil
     }
 
     static func releaseStagingDirectory(

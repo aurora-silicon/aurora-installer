@@ -156,6 +156,368 @@
       XCTAssertEqual(count, 2)
     }
 
+    func testReplanReusesAssetsAcrossSymlinkedStagingDirectory() async throws {
+      let fm = FileManager.default
+      let root = temporaryDirectory()
+      defer { try? fm.removeItem(at: root) }
+      let realHome = root.appendingPathComponent("real-home", isDirectory: true)
+      let realStaging = realHome.appendingPathComponent("staging", isDirectory: true)
+      try fm.createDirectory(at: realStaging, withIntermediateDirectories: true)
+      let linkHome = root.appendingPathComponent("link-home", isDirectory: true)
+      try fm.createSymbolicLink(at: linkHome, withDestinationURL: realHome)
+      let linkStaging = linkHome.appendingPathComponent("staging", isDirectory: true)
+
+      let fixture = try makeFixture()
+      let first = try await fixture.preparer.prepare(
+        fixture.request(stagingDirectory: realStaging)
+      )
+      let linkReleaseDir = linkStaging.appendingPathComponent(
+        first.installer.evidenceRevision, isDirectory: true
+      )
+      XCTAssertNotEqual(
+        first.metadata.fileURL.deletingLastPathComponent().standardizedFileURL,
+        linkReleaseDir.standardizedFileURL
+      )
+
+      let recorder = AssetStagingProgressRecorder()
+      let second = try await fixture.preparer.prepare(
+        fixture.request(stagingDirectory: linkStaging),
+        progress: recorder.handler,
+        previouslyPrepared: first
+      )
+      XCTAssertTrue(recorder.events.isEmpty)
+      XCTAssertEqual(first.payload.fileURL, second.payload.fileURL)
+      let countAfterLink = await fixture.downloader.downloadCount
+      XCTAssertEqual(countAfterLink, 2)
+
+      // Reverse direction: staged via symlink, replanned via real path.
+      let reverseFixture = try makeFixture(evidenceRevision: "evidence-s4-reverse")
+      let third = try await reverseFixture.preparer.prepare(
+        reverseFixture.request(stagingDirectory: linkStaging)
+      )
+      let reverseRecorder = AssetStagingProgressRecorder()
+      let fourth = try await reverseFixture.preparer.prepare(
+        reverseFixture.request(stagingDirectory: realStaging),
+        progress: reverseRecorder.handler,
+        previouslyPrepared: third
+      )
+      XCTAssertTrue(reverseRecorder.events.isEmpty)
+      XCTAssertEqual(third.payload.fileURL, fourth.payload.fileURL)
+      let reverseCount = await reverseFixture.downloader.downloadCount
+      XCTAssertEqual(reverseCount, 2)
+    }
+
+    func testReplanReusesAssetsAcrossCaseVariantStagingDirectory() async throws {
+      let fm = FileManager.default
+      let root = temporaryDirectory()
+      defer { try? fm.removeItem(at: root) }
+      let mixedHome = root.appendingPathComponent("MixedCaseHome", isDirectory: true)
+      let lowerHome = root.appendingPathComponent("mixedcasehome", isDirectory: true)
+      let mixedStaging = mixedHome.appendingPathComponent("staging", isDirectory: true)
+      let lowerStaging = lowerHome.appendingPathComponent("staging", isDirectory: true)
+      try fm.createDirectory(at: mixedStaging, withIntermediateDirectories: true)
+
+      guard
+        let mixedID = try? mixedHome.resourceValues(forKeys: [.fileResourceIdentifierKey])
+          .fileResourceIdentifier,
+        let lowerID = try? lowerHome.resourceValues(forKeys: [.fileResourceIdentifierKey])
+          .fileResourceIdentifier,
+        mixedID.isEqual(lowerID)
+      else {
+        throw XCTSkip("Temporary volume is case-sensitive")
+      }
+
+      let fixture = try makeFixture()
+      let first = try await fixture.preparer.prepare(
+        fixture.request(stagingDirectory: mixedStaging)
+      )
+      let lowerReleaseDir = lowerStaging.appendingPathComponent(
+        first.installer.evidenceRevision, isDirectory: true
+      )
+      XCTAssertNotEqual(
+        first.metadata.fileURL.deletingLastPathComponent().standardizedFileURL,
+        lowerReleaseDir.standardizedFileURL
+      )
+
+      let recorder = AssetStagingProgressRecorder()
+      let second = try await fixture.preparer.prepare(
+        fixture.request(stagingDirectory: lowerStaging),
+        progress: recorder.handler,
+        previouslyPrepared: first
+      )
+      XCTAssertTrue(recorder.events.isEmpty)
+      XCTAssertEqual(first.payload.fileURL, second.payload.fileURL)
+      let count = await fixture.downloader.downloadCount
+      XCTAssertEqual(count, 2)
+
+      // Removing metadata exercises the includePayload == false fallback reuse
+      // branch against a case-variant staging directory.
+      let deferredFixture = try makeFixture(evidenceRevision: "evidence-s4-deferred")
+      let staged = try await deferredFixture.preparer.prepare(
+        deferredFixture.request(stagingDirectory: mixedStaging)
+      )
+      try fm.removeItem(at: staged.metadata.fileURL)
+      let deferred = try await deferredFixture.preparer.prepare(
+        deferredFixture.request(stagingDirectory: lowerStaging),
+        previouslyPrepared: staged,
+        includePayload: false
+      )
+      XCTAssertEqual(deferred.payload.fileURL, staged.payload.fileURL)
+      let countAfterDeferred = await deferredFixture.downloader.downloadCount
+      XCTAssertEqual(countAfterDeferred, 3)
+    }
+
+    func testReplanDoesNotReuseAssetsFromDifferentStagingDirectory() async throws {
+      let fm = FileManager.default
+      let root = temporaryDirectory()
+      defer { try? fm.removeItem(at: root) }
+      let firstStaging = root.appendingPathComponent("staging-a", isDirectory: true)
+      let secondStaging = root.appendingPathComponent("staging-b", isDirectory: true)
+      let thirdStaging = root.appendingPathComponent("staging-c", isDirectory: true)
+
+      let fixture = try makeFixture()
+      let first = try await fixture.preparer.prepare(
+        fixture.request(stagingDirectory: firstStaging)
+      )
+      let second = try await fixture.preparer.prepare(
+        fixture.request(stagingDirectory: secondStaging),
+        previouslyPrepared: first
+      )
+
+      XCTAssertFalse(
+        InstallerAssetPreparer.sameDirectory(
+          first.metadata.fileURL.deletingLastPathComponent(),
+          second.metadata.fileURL.deletingLastPathComponent()
+        )
+      )
+      let count = await fixture.downloader.downloadCount
+      XCTAssertEqual(count, 4)
+
+      // With includePayload == false, a still-present payload in the old
+      // staging directory must not be paired with metadata in the new one.
+      let third = try await fixture.preparer.prepare(
+        fixture.request(stagingDirectory: thirdStaging),
+        previouslyPrepared: first,
+        includePayload: false
+      )
+      XCTAssertFalse(
+        InstallerAssetPreparer.sameDirectory(
+          first.payload.fileURL.deletingLastPathComponent(),
+          third.payload.fileURL.deletingLastPathComponent()
+        )
+      )
+      XCTAssertTrue(
+        InstallerAssetPreparer.sameDirectory(
+          third.metadata.fileURL.deletingLastPathComponent(),
+          third.payload.fileURL.deletingLastPathComponent()
+        )
+      )
+      XCTAssertFalse(third.payload.reusedExistingFile)
+      XCTAssertFalse(fm.fileExists(atPath: third.payload.fileURL.path))
+      let countAfterDeferred = await fixture.downloader.downloadCount
+      XCTAssertEqual(countAfterDeferred, 5)
+    }
+
+    func testReplanReusesPayloadWhenDeferredInSymlinkedStagingDirectory() async throws {
+      let fm = FileManager.default
+      let root = temporaryDirectory()
+      defer { try? fm.removeItem(at: root) }
+      let realHome = root.appendingPathComponent("real-home", isDirectory: true)
+      let realStaging = realHome.appendingPathComponent("staging", isDirectory: true)
+      try fm.createDirectory(at: realStaging, withIntermediateDirectories: true)
+      let linkHome = root.appendingPathComponent("link-home", isDirectory: true)
+      try fm.createSymbolicLink(at: linkHome, withDestinationURL: realHome)
+      let linkStaging = linkHome.appendingPathComponent("staging", isDirectory: true)
+
+      let fixture = try makeFixture()
+      let first = try await fixture.preparer.prepare(
+        fixture.request(stagingDirectory: realStaging)
+      )
+      // Remove metadata so prepare(includePayload: false) re-stages metadata
+      // and reaches the previous.payload reuse fallback.
+      try fm.removeItem(at: first.metadata.fileURL)
+
+      let second = try await fixture.preparer.prepare(
+        fixture.request(stagingDirectory: linkStaging),
+        previouslyPrepared: first,
+        includePayload: false
+      )
+      XCTAssertEqual(second.payload.fileURL, first.payload.fileURL)
+      let count = await fixture.downloader.downloadCount
+      XCTAssertEqual(count, 3)
+    }
+
+    func testSameDirectoryRejectsLeafSymlinkDanglingSymlinkAndNonDirectoryPaths() async throws {
+      let fm = FileManager.default
+      let root = temporaryDirectory()
+      defer { try? fm.removeItem(at: root) }
+
+      let realStaging = root.appendingPathComponent("real-staging", isDirectory: true)
+      let linkedParent = root.appendingPathComponent("linked-parent", isDirectory: true)
+      try fm.createDirectory(at: realStaging, withIntermediateDirectories: true)
+      try fm.createDirectory(at: linkedParent, withIntermediateDirectories: true)
+
+      let fixture = try makeFixture()
+      let first = try await fixture.preparer.prepare(
+        fixture.request(stagingDirectory: realStaging)
+      )
+      let realReleaseDir = first.metadata.fileURL.deletingLastPathComponent()
+      let leafLinkReleaseDir = linkedParent.appendingPathComponent(
+        first.installer.evidenceRevision, isDirectory: true
+      )
+      try fm.createSymbolicLink(at: leafLinkReleaseDir, withDestinationURL: realReleaseDir)
+      let leafLinkWithTrailingSlash = URL(
+        fileURLWithPath: leafLinkReleaseDir.path + "/", isDirectory: true
+      )
+
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(realReleaseDir, leafLinkReleaseDir))
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(leafLinkReleaseDir, realReleaseDir))
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(leafLinkReleaseDir, leafLinkReleaseDir))
+      XCTAssertFalse(
+        InstallerAssetPreparer.sameDirectory(realReleaseDir, leafLinkWithTrailingSlash))
+
+      // Replanning against a leaf-symlink release directory must not bypass
+      // VerifiedArtifactStager.ensureSafeDirectory.
+      await assertAssetPreparationThrows(
+        try await fixture.preparer.prepare(
+          fixture.request(stagingDirectory: linkedParent),
+          previouslyPrepared: first
+        )
+      ) { error in
+        XCTAssertEqual(error as? ArtifactStageError, .unsafeStagingDirectory)
+      }
+      await assertAssetPreparationThrows(
+        try await fixture.preparer.prepare(
+          fixture.request(stagingDirectory: linkedParent),
+          previouslyPrepared: first,
+          includePayload: false
+        )
+      ) { error in
+        XCTAssertEqual(error as? ArtifactStageError, .unsafeStagingDirectory)
+      }
+
+      // Dangling leaf symlinks are symlinks, not valid directories.
+      let missingTarget = root.appendingPathComponent("missing-target", isDirectory: true)
+      let danglingLeaf = realStaging.appendingPathComponent("dangling-leaf", isDirectory: true)
+      try fm.createSymbolicLink(at: danglingLeaf, withDestinationURL: missingTarget)
+      let aliasStaging = root.appendingPathComponent("alias-staging", isDirectory: true)
+      try fm.createSymbolicLink(at: aliasStaging, withDestinationURL: realStaging)
+      let danglingViaAlias = aliasStaging.appendingPathComponent("dangling-leaf", isDirectory: true)
+
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(danglingLeaf, danglingLeaf))
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(danglingLeaf, danglingViaAlias))
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(danglingLeaf, realReleaseDir))
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(realReleaseDir, danglingLeaf))
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(danglingLeaf, missingTarget))
+
+      // Regular files, paths under regular files (ENOTDIR), and non-file URLs
+      // are never equal directories.
+      let regularFile = realStaging.appendingPathComponent("not-a-directory", isDirectory: false)
+      try Data("x".utf8).write(to: regularFile)
+      let underFile = regularFile.appendingPathComponent("child", isDirectory: true)
+      let httpsURL = URL(string: "https://example.com/staging")!
+
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(regularFile, regularFile))
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(underFile, underFile))
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(httpsURL, httpsURL))
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(httpsURL, realReleaseDir))
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(realReleaseDir, httpsURL))
+    }
+
+    func testReplanReusesAssetsAcrossUnicodeNormalization() async throws {
+      let fm = FileManager.default
+      let root = temporaryDirectory()
+      defer { try? fm.removeItem(at: root) }
+      let nfcHome = root.appendingPathComponent("Caf\u{00E9}", isDirectory: true)
+      let nfdHome = root.appendingPathComponent("Cafe\u{0301}", isDirectory: true)
+      let nfcStaging = nfcHome.appendingPathComponent("staging", isDirectory: true)
+      let nfdStaging = nfdHome.appendingPathComponent("staging", isDirectory: true)
+      try fm.createDirectory(at: nfcStaging, withIntermediateDirectories: true)
+
+      guard
+        let nfcID = try? nfcHome.resourceValues(forKeys: [.fileResourceIdentifierKey])
+          .fileResourceIdentifier,
+        let nfdID = try? nfdHome.resourceValues(forKeys: [.fileResourceIdentifierKey])
+          .fileResourceIdentifier,
+        nfcID.isEqual(nfdID)
+      else {
+        throw XCTSkip("Temporary volume does not equate NFC and NFD paths")
+      }
+
+      let fixture = try makeFixture()
+      let first = try await fixture.preparer.prepare(
+        fixture.request(stagingDirectory: nfcStaging)
+      )
+      let recorder = AssetStagingProgressRecorder()
+      let second = try await fixture.preparer.prepare(
+        fixture.request(stagingDirectory: nfdStaging),
+        progress: recorder.handler,
+        previouslyPrepared: first
+      )
+      XCTAssertTrue(recorder.events.isEmpty)
+      XCTAssertEqual(first.payload.fileURL, second.payload.fileURL)
+      let count = await fixture.downloader.downloadCount
+      XCTAssertEqual(count, 2)
+    }
+
+    func testSameDirectoryFallsBackWhenPathsDoNotExist() throws {
+      let fm = FileManager.default
+      let root = temporaryDirectory()
+      defer { try? fm.removeItem(at: root) }
+      let realParent = root.appendingPathComponent("real-parent", isDirectory: true)
+      let otherParent = root.appendingPathComponent("other-parent", isDirectory: true)
+      let otherSub = otherParent.appendingPathComponent("sub", isDirectory: true)
+      try fm.createDirectory(at: realParent, withIntermediateDirectories: true)
+      try fm.createDirectory(at: otherSub, withIntermediateDirectories: true)
+      let linkParent = root.appendingPathComponent("link-parent", isDirectory: true)
+      try fm.createSymbolicLink(at: linkParent, withDestinationURL: realParent)
+      let symlinkToOther = realParent.appendingPathComponent("symlink-to-other", isDirectory: true)
+      try fm.createSymbolicLink(at: symlinkToOther, withDestinationURL: otherSub)
+
+      let missingReal = realParent.appendingPathComponent("not-yet-created", isDirectory: true)
+      let missingLink = linkParent.appendingPathComponent("not-yet-created", isDirectory: true)
+      let missingOther = realParent.appendingPathComponent("other-missing", isDirectory: true)
+
+      XCTAssertTrue(InstallerAssetPreparer.sameDirectory(missingReal, missingLink))
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(missingReal, missingOther))
+
+      // Asymmetric existence: an existing directory never matches a nonexistent
+      // path, including one whose lexical `..` collapse would point at it.
+      let existingRev = realParent.appendingPathComponent("existing-rev", isDirectory: true)
+      try fm.createDirectory(at: existingRev, withIntermediateDirectories: true)
+      let nonexistentCollapseToExisting = URL(
+        fileURLWithPath: realParent.path + "/nonexistent/../existing-rev", isDirectory: true
+      )
+      XCTAssertFalse(
+        InstallerAssetPreparer.sameDirectory(existingRev, nonexistentCollapseToExisting))
+      XCTAssertFalse(
+        InstallerAssetPreparer.sameDirectory(nonexistentCollapseToExisting, existingRev))
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(existingRev, missingReal))
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(missingReal, existingRev))
+
+      // Raw `..` after a nonexistent component must not lexically collapse even
+      // when both paths are missing.
+      let nonexistentCollapseToMissing = URL(
+        fileURLWithPath: realParent.path + "/nonexistent/../not-yet-created", isDirectory: true
+      )
+      XCTAssertFalse(
+        InstallerAssetPreparer.sameDirectory(missingReal, nonexistentCollapseToMissing))
+      XCTAssertFalse(
+        InstallerAssetPreparer.sameDirectory(nonexistentCollapseToMissing, missingReal))
+      XCTAssertFalse(
+        InstallerAssetPreparer.sameDirectory(
+          nonexistentCollapseToMissing, nonexistentCollapseToMissing))
+
+      // Raw `..` after an existing symlink resolves through the symlink target
+      // (POSIX semantics) rather than collapsing lexically.
+      let viaSymlinkDotDot = URL(
+        fileURLWithPath: symlinkToOther.path + "/../not-yet-created", isDirectory: true
+      )
+      let missingInOther = otherParent.appendingPathComponent("not-yet-created", isDirectory: true)
+      XCTAssertFalse(InstallerAssetPreparer.sameDirectory(viaSymlinkDotDot, missingReal))
+      XCTAssertTrue(InstallerAssetPreparer.sameDirectory(viaSymlinkDotDot, missingInOther))
+    }
+
     func testReleaseCoordinatorFetchesSignedCatalogThenStagesExactAssets()
       async throws
     {
